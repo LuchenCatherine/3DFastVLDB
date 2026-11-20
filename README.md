@@ -9,7 +9,6 @@ GPU spatial join for 3D triangle meshes on NVIDIA RT cores (OptiX). Both inputs 
 | `spatialJoinPaperBatchGAS/` | The system (`mainPaperBatchGAS`): batched GAS grouping, large-object partitioning and culling, edge dedup, incremental insert/delete. `STRUCTURES.md` describes the main data structures. |
 | `spatialJoinPaperBatchGAS/scripts/` | Experiment scripts, machine calibration, data preparation. See `scripts/README.md` and `scripts/NEW_MACHINE.md`. |
 | `baseline/` | CPU baseline (`cpu_join`, CGAL + OpenMP) and `partition_pieces`. |
-| `baselines_ext/librts_bench/` | Update-cost benchmark for LibRTS, with two bug fixes to its headers (see its README). |
 | `heldout_data/scripts/` | Generators for the held-out calibration and test scenes. |
 | `common/` | `gdt` helper library and third-party headers (from Ingo Wald's OptiX 7 course, Apache-2.0). |
 | `models/kidney_female_left/` | Small sample dataset (HuBMAP reference organ, 26 meshes) for a smoke test. |
@@ -63,4 +62,4 @@ Machine constants for RTX 3090 Ti, 4090 and 5090 are included in `scripts/machin
 
 ## License
 
-See `LICENSE`. Code under `common/` keeps its original Apache-2.0 license; `baselines_ext/librts_bench/include_patched/` is derived from LibRTS (MIT, The Ohio State University).
+See `LICENSE`. Code under `common/` keeps its original Apache-2.0 license.
