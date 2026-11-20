@@ -1,0 +1,8 @@
+build*/
+results/
+experiment_data/
+our_pairs.csv
+*.log
+__pycache__/
+.vscode/
+.claude/
