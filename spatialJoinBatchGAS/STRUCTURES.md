@@ -1,4 +1,4 @@
-# 数据结构速查（spatialJoinPaperBatchGAS）
+# 数据结构速查（spatialJoinBatchGAS）
 
 读代码时忘了某个结构长什么样，就来这里查。字段说明都对照过代码（2026-11-07）。
 在 VS Code 里用 Ctrl+Shift+V 打开预览，或者右键 "Open Preview to the Side" 和代码并排看。

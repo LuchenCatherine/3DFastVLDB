@@ -121,14 +121,14 @@ static void partitionSet(const std::string& dir, std::size_t pieceTris, bool sah
         // Each piece is a list of triangle ids into F.
         std::vector<std::vector<std::size_t>> groups;
         if (sah) {
-            std::vector<osc::AABB> boxes(F.size());
+            std::vector<rtspatial3d::AABB> boxes(F.size());
             for (std::size_t i = 0; i < F.size(); ++i)
                 for (int c = 0; c < 3; ++c)
                     for (int d = 0; d < 3; ++d) {
                         boxes[i].minC[d] = std::min(boxes[i].minC[d], V[F[i][c]][d]);
                         boxes[i].maxC[d] = std::max(boxes[i].maxC[d], V[F[i][c]][d]);
                     }
-            osc::SpatialGrouper g((int)pieceTris);
+            rtspatial3d::SpatialGrouper g((int)pieceTris);
             g.bulkLoad(boxes, std::vector<long long>(F.size(), 1));
             for (auto& lf : g.leaves) groups.emplace_back(lf.objectIndices.begin(), lf.objectIndices.end());
         } else {

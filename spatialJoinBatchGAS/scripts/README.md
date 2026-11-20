@@ -6,7 +6,7 @@ These scripts reproduce every experiment reported in the paper (`paper_draft/sec
 
 ```bash
 cd build && make mainPaperBatchGAS cpu_join          # cpu_join only for baseline_cpu.sh
-cd ../spatialJoinPaperBatchGAS/scripts
+cd ../spatialJoinBatchGAS/scripts
 ./calibrate.sh                                        # machine constants, once per GPU
 ./prepare_data.sh                                     # derived inputs, once
 ./overview.sh                                         # one experiment

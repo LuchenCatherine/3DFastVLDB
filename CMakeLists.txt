@@ -73,5 +73,5 @@ add_subdirectory(common/glfWindow EXCLUDE_FROM_ALL)
 
 set(optix_LIBRARY "")
 
-add_subdirectory(spatialJoinPaperBatchGAS)
+add_subdirectory(spatialJoinBatchGAS)
 add_subdirectory(baseline)

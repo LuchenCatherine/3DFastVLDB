@@ -6,8 +6,8 @@ GPU spatial join for 3D triangle meshes on NVIDIA RT cores (OptiX). Both inputs 
 
 | Path | Contents |
 |---|---|
-| `spatialJoinPaperBatchGAS/` | The system (`mainPaperBatchGAS`): batched GAS grouping, large-object partitioning and culling, edge dedup, incremental insert/delete. `STRUCTURES.md` describes the main data structures. |
-| `spatialJoinPaperBatchGAS/scripts/` | Experiment scripts, machine calibration, data preparation. See `scripts/README.md` and `scripts/NEW_MACHINE.md`. |
+| `spatialJoinBatchGAS/` | The system (`mainPaperBatchGAS`): batched GAS grouping, large-object partitioning and culling, edge dedup, incremental insert/delete. `STRUCTURES.md` describes the main data structures. |
+| `spatialJoinBatchGAS/scripts/` | Experiment scripts, machine calibration, data preparation. See `scripts/README.md` and `scripts/NEW_MACHINE.md`. |
 | `baseline/` | CPU baseline (`cpu_join`, CGAL + OpenMP) and `partition_pieces`. |
 | `heldout_data/scripts/` | Generators for the held-out calibration and test scenes. |
 | `common/` | `gdt` helper library and third-party headers (from Ingo Wald's OptiX 7 course, Apache-2.0). |
@@ -47,12 +47,12 @@ The full datasets are too large for this repository. They come from public sourc
 - **FlyWire** neurons (held-out test): https://flywire.ai, fetched with `heldout_data/scripts/flywire_fetch.py`
 - **Thingi10K** (held-out test): https://ten-thousand-models.appspot.com
 
-`spatialJoinPaperBatchGAS/scripts/prepare_data.sh` derives the experiment inputs from these.
+`spatialJoinBatchGAS/scripts/prepare_data.sh` derives the experiment inputs from these.
 
 ## Reproducing the experiments
 
 ```bash
-cd spatialJoinPaperBatchGAS/scripts
+cd spatialJoinBatchGAS/scripts
 ./calibrate.sh        # machine constants, once per GPU
 ./prepare_data.sh     # derived inputs, once
 ./run_all.sh          # every experiment, or run one script such as ./overview.sh
