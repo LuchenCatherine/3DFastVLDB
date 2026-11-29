@@ -14,6 +14,8 @@
 // limitations under the License.                                           //
 // ======================================================================== //
 
+// Modified for 3D-RTSJ, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
+
 // CLI driver for the batched-GAS spatial join and its experiment modes.
 //
 //   <setA_folder> <setB_folder_or_file> <launchDim> <face_threshold>

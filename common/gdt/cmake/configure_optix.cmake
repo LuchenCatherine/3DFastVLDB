@@ -14,6 +14,9 @@
 # limitations under the License.                                           #
 # ======================================================================== #
 
+# Modified for 3D-RTSJ: -use_fast_math removed from the PTX compile options (its flush-to-zero
+# dropped some ray-triangle intersections).
+
 set(CMAKE_MODULE_PATH
   "${PROJECT_SOURCE_DIR}/cmake"
 #  "${CMAKE_CURRENT_SOURCE_DIR}/../cmake"

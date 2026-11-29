@@ -10,7 +10,7 @@ GPU spatial join for 3D triangle meshes on NVIDIA RT cores (OptiX). Both inputs 
 | `spatialJoinBatchGAS/scripts/` | Experiment scripts, machine calibration, data preparation. See `scripts/README.md` and `scripts/NEW_MACHINE.md`. |
 | `baseline/` | CPU baseline (`cpu_join`, CGAL + OpenMP) and `partition_pieces`. |
 | `heldout_data/scripts/` | Generators for the held-out calibration and test scenes. |
-| `common/` | `gdt` helper library and third-party headers (from Ingo Wald's OptiX 7 course, Apache-2.0). |
+| `common/` | `gdt` helper library and third-party headers, from Ingo Wald's OptiX 7 course (see License). |
 | `models/kidney_female_left/` | Small sample dataset (HuBMAP reference organ, 26 meshes) for a smoke test. |
 
 ## Requirements
@@ -62,4 +62,11 @@ Machine constants for RTX 3090 Ti, 4090 and 5090 are included in `scripts/machin
 
 ## License
 
-See `LICENSE`. Code under `common/` keeps its original Apache-2.0 license.
+Apache License 2.0, see `LICENSE`.
+
+Parts of this repository are derived from Ingo Wald's OptiX 7 course (https://github.com/ingowald/optix7course, Apache-2.0) and keep its copyright headers:
+
+- `common/` (`gdt`, `glfWindow`, `3rdParty/`); `common/gdt/cmake/configure_optix.cmake` is modified (no `-use_fast_math`).
+- The OptiX setup code of `spatialJoinBatchGAS/`, modified: `util/optix7.h`, `util/CUDABuffer.h`, `main2.cpp`, `device/LaunchParams2.h`, `device/devicePrograms2.cu`, `renderer/pipeline.cpp` and `renderer/SpatialJoinRenderer2.h` (OptiX context, module, program, pipeline and SBT setup), and the two `CMakeLists.txt` files (root and `spatialJoinBatchGAS/`).
+
+The single-file libraries in `common/3rdParty/` (tiny_obj_loader, stb_image, the PLY reader) and GLFW keep their own licenses, stated in their source files.

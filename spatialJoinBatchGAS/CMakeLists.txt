@@ -14,6 +14,8 @@
 # limitations under the License.                                           #
 # ======================================================================== #
 
+# Modified for 3D-RTSJ, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
+
 find_package(Boost REQUIRED COMPONENTS filesystem)
 find_package(OpenMP REQUIRED)
 
