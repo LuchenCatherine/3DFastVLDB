@@ -56,7 +56,7 @@ class SpatialGrouper {
 public:
     struct Leaf {
         AABB bbox;
-        std::vector<int> objectIndices;
+        std::vector<int> unitIndices;
         long long triangleCount = 0;
         // >= 0: leaf holds only units of this one partitioned object, and
         // insert() never adds other units to it. -1: shared leaf.
@@ -68,7 +68,7 @@ public:
         Leaf() = default;
         // NSDMI breaks aggregate init in C++11; this ctor keeps Leaf{...} working.
         Leaf(const AABB& b, std::vector<int> ids, long long t, int o = -1, int g = -1)
-            : bbox(b), objectIndices(std::move(ids)), triangleCount(t), owner(o), group(g) {}
+            : bbox(b), unitIndices(std::move(ids)), triangleCount(t), owner(o), group(g) {}
     };
 
     std::vector<Leaf> leaves;
@@ -88,9 +88,9 @@ public:
         if (boxes.empty()) return;
         std::vector<int> ids(boxes.size()); std::iota(ids.begin(), ids.end(), 0);
         scene_ = bounds(ids, boxes); sceneArea_ = std::max(scene_.surfaceArea(), kEps);
-        auto groups = build(ids, boxes, tris);
-        leaves.reserve(groups.size());
-        for (auto& g : groups) leaves.push_back(asLeaf(std::move(g)));
+        auto pieces = build(ids, boxes, tris);
+        leaves.reserve(pieces.size());
+        for (auto& p : pieces) leaves.push_back(asLeaf(std::move(p)));
     }
 
     // Takes leaves grouped elsewhere (e.g. per-object batching in
@@ -115,28 +115,37 @@ public:
             throw std::invalid_argument("SpatialGrouper::insert: invalid object");
         if (!sameBox(box, boxes[id]) || triCount != tris[id])
             throw std::invalid_argument("SpatialGrouper::insert: object arguments disagree with indexed arrays");
+        // Case 1: empty grouper. The unit starts the first leaf and the scene.
         if (leaves.empty()) {
-            leaves.push_back(Leaf{box, {id}, triCount, -1, group}); scene_ = box;
-            sceneArea_ = std::max(box.surfaceArea(), kEps); return {0};
+            leaves.push_back(Leaf{box, {id}, triCount, -1, group});
+            scene_ = box;
+            sceneArea_ = std::max(box.surfaceArea(), kEps);
+            return {0};
         }
-        if (leafCapacity == 1) {
-            leaves.push_back(Leaf{box, {id}, triCount, -1, group}); scene_.expand(box);
+        // Case 2: capacity 1, or no shared leaf of this group (all owned, or
+        // a new group). The unit starts a new leaf of its own.
+        const int dst = (leafCapacity == 1) ? -1 : chooseLeaf(box, triCount, group);
+        if (dst < 0) {
+            leaves.push_back(Leaf{box, {id}, triCount, -1, group});
+            scene_.expand(box);
             sceneArea_ = std::max(scene_.surfaceArea(), kEps);
-            return {static_cast<int>(leaves.size()-1)};
+            return {static_cast<int>(leaves.size() - 1)};
         }
-        const int dst = chooseLeaf(box, triCount, group);
-        if (dst < 0) { // no shared leaf of this group (all owned, or a new group): start one
-            leaves.push_back(Leaf{box, {id}, triCount, -1, group}); scene_.expand(box);
-            sceneArea_ = std::max(scene_.surfaceArea(), kEps);
-            return {static_cast<int>(leaves.size()-1)};
-        }
-        auto ids = leaves[dst].objectIndices; ids.push_back(id);
-        scene_.expand(box); sceneArea_ = std::max(scene_.surfaceArea(), kEps);
-        auto groups = build(ids, boxes, tris);
-        std::vector<int> changed{dst}; leaves[dst] = asLeaf(std::move(groups[0])); leaves[dst].group = group;
-        for (std::size_t i = 1; i < groups.size(); ++i) {
-            leaves.push_back(asLeaf(std::move(groups[i]))); leaves.back().group = group;
-            changed.push_back(static_cast<int>(leaves.size()-1));
+        // Case 3: add the unit to leaf dst and re-split it if it overflows.
+        // The first resulting piece replaces dst, the others become new leaves.
+        auto ids = leaves[dst].unitIndices;
+        ids.push_back(id);
+        scene_.expand(box);
+        sceneArea_ = std::max(scene_.surfaceArea(), kEps);
+        auto pieces = build(ids, boxes, tris);
+
+        std::vector<int> changed{dst};
+        leaves[dst] = asLeaf(std::move(pieces[0]));
+        leaves[dst].group = group;
+        for (std::size_t i = 1; i < pieces.size(); ++i) {
+            leaves.push_back(asLeaf(std::move(pieces[i])));
+            leaves.back().group = group;
+            changed.push_back(static_cast<int>(leaves.size() - 1));
         }
         return changed;
     }
@@ -158,16 +167,16 @@ public:
         RemoveResult r;
         int src = -1;
         if (leafHint >= 0 && leafHint < static_cast<int>(leaves.size())) {
-            const auto& ids = leaves[leafHint].objectIndices;
+            const auto& ids = leaves[leafHint].unitIndices;
             if (std::find(ids.begin(), ids.end(), id) != ids.end()) src = leafHint;
         }
         for (int i = 0; src < 0 && i < static_cast<int>(leaves.size()); ++i) {
-            const auto& ids = leaves[i].objectIndices;
+            const auto& ids = leaves[i].unitIndices;
             if (std::find(ids.begin(), ids.end(), id) != ids.end()) { src = i; break; }
         }
         if (src < 0) throw std::out_of_range("SpatialGrouper::remove: object not found in any leaf");
 
-        auto remaining = leaves[src].objectIndices;
+        auto remaining = leaves[src].unitIndices;
         remaining.erase(std::remove(remaining.begin(), remaining.end(), id), remaining.end());
 
         if (remaining.empty()) {
@@ -229,16 +238,24 @@ private:
     }
     // Union bounding box of the given object ids.
     static AABB bounds(const std::vector<int>& ids, const std::vector<AABB>& b) {
-        AABB x; for (int id: ids) x.expand(b[id]); return x;
+        AABB box;
+        for (int id : ids) box.expand(b[id]);
+        return box;
     }
     // Total triangle count of the given object ids.
     static long long triSum(const std::vector<int>& ids, const std::vector<long long>& t) {
-        long long x=0; for (int id:ids) x += t[id]; return x;
+        long long sum = 0;
+        for (int id : ids) sum += t[id];
+        return sum;
     }
     // Builds a Piece (box + triangle sum + ids) for a set of object ids.
     Piece piece(std::vector<int> ids, const std::vector<AABB>& b,
                 const std::vector<long long>& t) const {
-        Piece p; p.box=bounds(ids,b); p.tris=triSum(ids,t); p.ids=std::move(ids); return p;
+        Piece p;
+        p.box = bounds(ids, b);
+        p.tris = triSum(ids, t);
+        p.ids = std::move(ids);
+        return p;
     }
     // Converts a Piece to the public Leaf representation.
     static Leaf asLeaf(Piece&& p) { return Leaf{p.box, std::move(p.ids), p.tris}; }
@@ -249,71 +266,124 @@ private:
         return (leafCapacity > 0 && n > static_cast<std::size_t>(leafCapacity)) ||
                (leafTriangleCapacity > 0 && t > leafTriangleCapacity);
     }
-    // Maps a coordinate to one of sahBins buckets along the current axis.
+    // Maps a center coordinate in [lo, lo + span] to one of kSahBins bins.
     int bin(float c, float lo, float span) const {
         if (!(span > 0)) return 0;
-        int b=static_cast<int>(((static_cast<double>(c)-lo)/span)*kSahBins);
-        return std::max(0,std::min(kSahBins-1,b));
+        const int b = static_cast<int>(((static_cast<double>(c) - lo) / span) * kSahBins);
+        return std::max(0, std::min(kSahBins - 1, b));
+    }
+    // Merges bin b into the running total acc.
+    static void addBin(Bin& acc, const Bin& b) {
+        acc.box.expand(b.box);
+        acc.tris += b.tris;
+        acc.count += b.count;
+    }
+    // SAH weight of one side of a split: max(triangles, units).
+    static double sahWeight(const Bin& side) {
+        return static_cast<double>(std::max<long long>(side.tris, side.count));
     }
 
-    // Binned SAH over unit centers on each axis: prefix/suffix sweeps give
-    // every split's cost = area(L)*w(L) + area(R)*w(R), with weight
-    // max(triangles, units). Returns the cheapest (invalid if all degenerate).
+    // Binned SAH. On each axis, units are dropped into kSahBins bins by
+    // their center, and every split "bins 0..s | bins s+1..end" is costed as
+    // area(left) * weight(left) + area(right) * weight(right).
+    // Returns the cheapest split over all axes (invalid if every axis has
+    // all centers equal).
     Split bestSplit(const std::vector<int>& ids, const std::vector<AABB>& boxes,
                     const std::vector<long long>& tris) const {
         Split best;
-        for (int a=0;a<3;++a) {
-            float lo=std::numeric_limits<float>::max(), hi=-lo;
-            for(int id:ids){lo=std::min(lo,boxes[id].center(a));hi=std::max(hi,boxes[id].center(a));}
-            const float span=hi-lo; if (!(span>0)) continue;
-            std::vector<Bin> bs(kSahBins);
-            for(int id:ids){auto& x=bs[bin(boxes[id].center(a),lo,span)];x.box.expand(boxes[id]);x.tris+=tris[id];++x.count;}
-            std::vector<AABB> lb(kSahBins),rb(kSahBins);
-            std::vector<long long> lt(kSahBins),rt(kSahBins);
-            std::vector<int> ln(kSahBins),rn(kSahBins);
-            AABB box; long long ts=0; int ns=0;
-            for(int i=0;i<kSahBins;++i){box.expand(bs[i].box);ts+=bs[i].tris;ns+=bs[i].count;lb[i]=box;lt[i]=ts;ln[i]=ns;}
-            box=AABB{};ts=0;ns=0;
-            for(int i=kSahBins-1;i>=0;--i){box.expand(bs[i].box);ts+=bs[i].tris;ns+=bs[i].count;rb[i]=box;rt[i]=ts;rn[i]=ns;}
-            for(int s=0;s<kSahBins-1;++s){
-                if(!ln[s]||!rn[s+1])continue;
-                const double lw=std::max<long long>(lt[s],ln[s]), rw=std::max<long long>(rt[s+1],rn[s+1]);
-                const double cost=lb[s].surfaceArea()*lw+rb[s+1].surfaceArea()*rw;
-                if(cost<best.cost)best=Split{a,s,lo,span,cost};
+        for (int axis = 0; axis < 3; ++axis) {
+            // range of unit centers along this axis
+            float lo = std::numeric_limits<float>::max(), hi = -lo;
+            for (int id : ids) {
+                lo = std::min(lo, boxes[id].center(axis));
+                hi = std::max(hi, boxes[id].center(axis));
+            }
+            const float span = hi - lo;
+            if (!(span > 0)) continue; // all centers equal: no split on this axis
+
+            // drop each unit into the bin of its center
+            std::vector<Bin> bins(kSahBins);
+            for (int id : ids) {
+                Bin& b = bins[bin(boxes[id].center(axis), lo, span)];
+                b.box.expand(boxes[id]);
+                b.tris += tris[id];
+                ++b.count;
+            }
+
+            // left[i] = bins 0..i merged, right[i] = bins i..end merged
+            std::vector<Bin> left(kSahBins), right(kSahBins);
+            Bin acc;
+            for (int i = 0; i < kSahBins; ++i) { addBin(acc, bins[i]); left[i] = acc; }
+            acc = Bin{};
+            for (int i = kSahBins - 1; i >= 0; --i) { addBin(acc, bins[i]); right[i] = acc; }
+
+            // split after bin s: left side = left[s], right side = right[s + 1]
+            for (int s = 0; s < kSahBins - 1; ++s) {
+                const Bin& L = left[s];
+                const Bin& R = right[s + 1];
+                if (L.count == 0 || R.count == 0) continue; // one side empty
+                const double cost = L.box.surfaceArea() * sahWeight(L)
+                                  + R.box.surfaceArea() * sahWeight(R);
+                if (cost < best.cost) best = Split{axis, s, lo, span, cost};
             }
         }
         return best;
     }
 
-    // Splits ids by s's bin boundary. If either side would be empty, falls
-    // back to a greedy triangle-weight balance (heaviest first), then to a
-    // plain halving, so recursion always makes progress.
-    std::pair<std::vector<int>,std::vector<int>> divide(
+    // Splits ids into two non-empty halves, so build() always makes progress:
+    //   1. by the SAH split s (bins 0..boundary go left);
+    //   2. if s is invalid: heaviest unit first, each to the lighter side;
+    //   3. if that still leaves a side empty: halve the sorted list.
+    std::pair<std::vector<int>, std::vector<int>> divide(
         const std::vector<int>& ids, const Split& s, const std::vector<AABB>& boxes,
         const std::vector<long long>& tris) const {
-        std::vector<int> l,r;
-        if(s.valid())for(int id:ids)(bin(boxes[id].center(s.axis),s.lo,s.span)<=s.boundary?l:r).push_back(id);
-        if(!l.empty()&&!r.empty())return{std::move(l),std::move(r)};
-        auto sorted=ids;
-        std::stable_sort(sorted.begin(),sorted.end(),[&](int a,int b){return tris[a]!=tris[b]?tris[a]>tris[b]:a<b;});
-        long long lw=0,rw=0;
-        for(int id:sorted){
-            long long w=std::max(1LL,tris[id]);
-            if(l.empty() || (!r.empty() && lw<=rw)){l.push_back(id);lw+=w;}
-            else{r.push_back(id);rw+=w;}
+        std::vector<int> left, right;
+
+        // 1. SAH split. A valid split has units on both sides (bestSplit
+        // skips splits with an empty side), so this returns whenever s is valid.
+        if (s.valid()) {
+            for (int id : ids) {
+                if (bin(boxes[id].center(s.axis), s.lo, s.span) <= s.boundary) left.push_back(id);
+                else right.push_back(id);
+            }
         }
-        if(l.empty()||r.empty()){auto m=sorted.begin()+sorted.size()/2;l.assign(sorted.begin(),m);r.assign(m,sorted.end());}
-        return{std::move(l),std::move(r)};
+        if (!left.empty() && !right.empty()) return {std::move(left), std::move(right)};
+
+        // 2. Greedy triangle balance: sort by triangles, descending (ties: lower id first).
+        std::vector<int> sorted = ids;
+        std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) {
+            if (tris[a] != tris[b]) return tris[a] > tris[b];
+            return a < b;
+        });
+        long long leftWeight = 0, rightWeight = 0;
+        for (int id : sorted) {
+            const long long w = std::max(1LL, tris[id]);
+            const bool toLeft = left.empty() || (!right.empty() && leftWeight <= rightWeight);
+            if (toLeft) { left.push_back(id);  leftWeight  += w; }
+            else        { right.push_back(id); rightWeight += w; }
+        }
+
+        // 3. Halve the sorted list.
+        if (left.empty() || right.empty()) {
+            const auto mid = sorted.begin() + sorted.size() / 2;
+            left.assign(sorted.begin(), mid);
+            right.assign(mid, sorted.end());
+        }
+        return {std::move(left), std::move(right)};
     }
 
-    // Recursive SAH split until every piece is within capacity.
-    std::vector<Piece> build(const std::vector<int>& ids,const std::vector<AABB>& boxes,
+    // Recursive split until every piece is within capacity (overLimit).
+    std::vector<Piece> build(const std::vector<int>& ids, const std::vector<AABB>& boxes,
                              const std::vector<long long>& tris) const {
-        if(ids.empty())return{};
-        if(!overLimit(ids.size(),triSum(ids,tris)))return{piece(ids,boxes,tris)};
-        auto halves=divide(ids,bestSplit(ids,boxes,tris),boxes,tris);
-        auto l=build(halves.first,boxes,tris),r=build(halves.second,boxes,tris);
-        l.reserve(l.size()+r.size());for(auto&x:r)l.push_back(std::move(x));return l;
+        if (ids.empty()) return {};
+        if (!overLimit(ids.size(), triSum(ids, tris))) return {piece(ids, boxes, tris)};
+
+        auto halves = divide(ids, bestSplit(ids, boxes, tris), boxes, tris);
+        std::vector<Piece> pieces = build(halves.first, boxes, tris);
+        std::vector<Piece> rightPieces = build(halves.second, boxes, tris);
+        pieces.reserve(pieces.size() + rightPieces.size());
+        for (auto& p : rightPieces) pieces.push_back(std::move(p));
+        return pieces;
     }
     // O(1) swap-with-last erase; records movedFrom/movedTo for callers'
     // parallel arrays (e.g. per-leaf GPU buffers).
@@ -330,15 +400,33 @@ private:
     // surface-area growth (+ a small per-triangle term); overflowing leaves
     // are heavily penalized. Ties: smaller union, then fewer triangles.
     // Returns -1 if no eligible leaf exists.
-    int chooseLeaf(const AABB& b,long long t,int group) const {
-        int best=-1;double score=std::numeric_limits<double>::infinity(),area=score;long long bt=std::numeric_limits<long long>::max();
-        for(int i=0;i<static_cast<int>(leaves.size());++i){
-            if(leaves[i].owner>=0)continue; // owned leaves take no other objects
-            if(leaves[i].group!=group)continue;         // nor do another group's leaves
-            AABB u=leaves[i].bbox;u.expand(b);long long nt=leaves[i].triangleCount+t;
-            double s=u.surfaceArea()-leaves[i].bbox.surfaceArea()+kRebuildCostPerTriangle*t;
-            if(overLimit(leaves[i].objectIndices.size()+1,nt))s+=sceneArea_*1e6; // overflow: last resort only
-            if(s<score||(s==score&&u.surfaceArea()<area)||(s==score&&u.surfaceArea()==area&&leaves[i].triangleCount<bt)){best=i;score=s;area=u.surfaceArea();bt=leaves[i].triangleCount;}}
+    int chooseLeaf(const AABB& b, long long t, int group) const {
+        int best = -1;
+        double bestScore = std::numeric_limits<double>::infinity();
+        double bestArea = std::numeric_limits<double>::infinity();
+        long long bestTris = std::numeric_limits<long long>::max();
+        for (int i = 0; i < static_cast<int>(leaves.size()); ++i) {
+            const Leaf& leaf = leaves[i];
+            if (leaf.owner >= 0) continue;      // owned leaves take no other objects
+            if (leaf.group != group) continue;  // nor do another group's leaves
+
+            AABB merged = leaf.bbox;
+            merged.expand(b);
+            const double mergedArea = merged.surfaceArea();
+            double score = mergedArea - leaf.bbox.surfaceArea() + kRebuildCostPerTriangle * t;
+            if (overLimit(leaf.unitIndices.size() + 1, leaf.triangleCount + t))
+                score += sceneArea_ * 1e6;      // overflow: last resort only
+
+            const bool better = score < bestScore
+                || (score == bestScore && mergedArea < bestArea)
+                || (score == bestScore && mergedArea == bestArea && leaf.triangleCount < bestTris);
+            if (better) {
+                best = i;
+                bestScore = score;
+                bestArea = mergedArea;
+                bestTris = leaf.triangleCount;
+            }
+        }
         return best;
     }
 };

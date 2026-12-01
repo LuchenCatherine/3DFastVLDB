@@ -45,6 +45,177 @@ namespace rtspatial3d {
         joinResident(isSelfJoin, dumpPairsCsvPath, bt);
     }
 
+    // ---- unit culling, the steps of joinResident's cull block ----
+
+    // Step 1: decide whether this query culls (env switches, valid indexes, partitioned objects, enough edges).
+    SpatialJoinRenderer::CullPlan SpatialJoinRenderer::decideCull(const JoinSide& A, const JoinSide& B)
+    {
+        CullPlan plan;
+        const bool anyPartitioned = A.partitioned || B.partitioned;
+        // RTSJ_CULL_FORCE=1: cull even without partitioned objects or enough
+        // edges, and ignore the 80% rule in applyCullToLaunch.
+        plan.force = std::getenv("RTSJ_CULL_FORCE") && std::atoi(std::getenv("RTSJ_CULL_FORCE")) != 0;
+        // Small joins sit at the fixed launch-cost floor, so dropping rays
+        // cannot pay for the cull kernels: only cull above
+        // RTSJ_CULL_MIN_EDGES total edges (default 10M).
+        const long long cullMinEdges = std::getenv("RTSJ_CULL_MIN_EDGES") ? std::atoll(std::getenv("RTSJ_CULL_MIN_EDGES")) : 10000000LL;
+        plan.totalEdges = (long long)A.edgeIndexBuffer.size + (long long)B.edgeIndexBuffer.size;
+        const bool bigEnough = plan.totalEdges >= cullMinEdges;
+        plan.doCull = cullEnabledFromEnv() && A.cullValid && B.cullValid && ((anyPartitioned && bigEnough) || plan.force);
+        plan.onGpu = cullGpuEnabledFromEnv();
+        plan.offReason = !cullEnabledFromEnv() ? "RTSJ_CULL=0"
+                       : !(A.cullValid && B.cullValid) ? "index invalidated by an incremental update"
+                       : !anyPartitioned ? "no partitioned objects, the IAS already tests object boxes"
+                       : !bigEnough ? "fewer edges than RTSJ_CULL_MIN_EDGES, the launch is at its fixed floor"
+                       : "";
+        return plan;
+    }
+
+    // Step 2: bring each side's culling index up to date after inserts/removes, and upload it to the GPU if needed.
+    void SpatialJoinRenderer::syncCullIndexes(JoinSide& A, JoinSide& B, const CullPlan& plan)
+    {
+        std::vector<JoinSide*> sides = {&A};
+        if (&B != &A) sides.push_back(&B);
+        for (JoinSide* sp : sides) {
+            JoinSide& s = *sp;
+            if (plan.doCull && (s.cullDirty || s.cullPending)) {
+                // first culled query after an insert/remove: sync the changed
+                // part of the side's culling index, or rebuild it
+                auto tRefresh = std::chrono::high_resolution_clock::now();
+                const size_t changed = s.cullUpdate.nodes.size() + s.cullUpdate.items.size();
+                const bool rebuild = s.cullDirty || !syncCull(s);
+                if (rebuild) refreshCull(s);
+                std::cout << "#spatial join: cull index " << (rebuild ? "rebuild" : "incremental sync")
+                           << " after incremental update (set " << s.label() << (rebuild ? "" : ", " + std::to_string(changed) + " changed nodes/items")
+                           << ", tree depth " << s.cullBvh.depth()
+                           << ") took " << std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tRefresh).count()
+                           << " seconds" << std::endl;
+            }
+            // not uploaded yet: upload lazily
+            if (plan.doCull && plan.onGpu && s.gpuCull.numUnits() != (int)s.units.size())
+                uploadGpuCull(s.gpuCull, s.cullBvh, s.unitBoxes, s.unitEdgeRange);
+        }
+    }
+
+    // Step 3 (GPU, default): one thread per unit tests its box against the other side's BoxBVH; only the totals come back.
+    void SpatialJoinRenderer::runCullGpu(JoinSide& A, JoinSide& B, bool isSelfJoin, CullPlan& plan)
+    {
+        // a prefix sum over kept units' edge counts gives the raygen table,
+        // which stays on the GPU (cull_gpu.h)
+        int k1 = 0, k2 = 0;
+        const long long e1 = A.gpuCull.cull(B.gpuCull, k1);
+        const long long e2 = isSelfJoin ? e1 : B.gpuCull.cull(A.gpuCull, k2);
+        if (isSelfJoin) k2 = k1;
+        plan.keptUnits1 = k1; plan.keptUnits2 = k2;
+        plan.liveUnits1 = A.gpuCull.numUnits(); plan.liveUnits2 = B.gpuCull.numUnits();
+        plan.prefix1.back() = (int)e1;
+        plan.prefix2.back() = (int)e2;
+        if (std::getenv("RTSJ_CULL_VERIFY")) verifyGpuCull(A, B);
+    }
+
+    // Debug check (RTSJ_CULL_VERIFY): the GPU cull must keep the same edges per unit as the CPU cull.
+    void SpatialJoinRenderer::verifyGpuCull(JoinSide& A, JoinSide& B)
+    {
+        // removed units have empty boxes and edge ranges either way
+        auto all = [](const JoinSide& s) { std::vector<int> ids(s.units.size()); for (int u = 0; u < (int)ids.size(); u++) ids[u] = u; return ids; };
+        const std::vector<int> idsA = all(A), idsB = all(B);
+        const std::vector<char> keepA = cullUnits(A.unitBoxes, idsA, B.cullBvh);
+        const std::vector<char> keepB = cullUnits(B.unitBoxes, idsB, A.cullBvh);
+        std::vector<int> gA, gB;
+        A.gpuCull.downloadCounts(gA);
+        B.gpuCull.downloadCounts(gB);
+        long long bad = 0;
+        for (size_t u = 0; u < idsA.size(); u++)
+            bad += gA[u] != (keepA[u] ? (int)(A.unitEdgeRange[u].second - A.unitEdgeRange[u].first) : 0);
+        for (size_t u = 0; u < idsB.size(); u++)
+            bad += gB[u] != (keepB[u] ? (int)(B.unitEdgeRange[u].second - B.unitEdgeRange[u].first) : 0);
+        std::cout << "#spatial join: cull verify (GPU vs CPU): " << bad << " mismatching units" << std::endl;
+    }
+
+    // Step 3 (CPU, RTSJ_CULL_GPU=0): test the live units on the host and build the kept-unit tables there.
+    void SpatialJoinRenderer::runCullCpu(const JoinSide& A, const JoinSide& B, bool isSelfJoin, CullPlan& plan)
+    {
+        const std::vector<int> idsA = liveUnits(A);
+        const std::vector<int> idsB = isSelfJoin ? idsA : liveUnits(B);
+        const std::vector<char> keepA = cullUnits(A.unitBoxes, idsA, B.cullBvh);
+        const std::vector<char> keepB = cullUnits(B.unitBoxes, idsB, A.cullBvh);
+
+        // kept units -> (ray-index prefix, first edge id) tables
+        auto tables = [](const std::vector<int>& ids, const std::vector<char>& keep,
+                         const std::vector<std::pair<size_t, size_t>>& range,
+                         std::vector<int>& prefix, std::vector<int>& begin) {
+            prefix.assign(1, 0);
+            begin.clear();
+            for (size_t k = 0; k < ids.size(); k++) {
+                const auto& r = range[ids[k]];
+                if (!keep[k] || r.second == r.first) continue;
+                begin.push_back((int)r.first);
+                prefix.push_back(prefix.back() + (int)(r.second - r.first));
+            }
+        };
+        tables(idsA, keepA, A.unitEdgeRange, plan.prefix1, plan.begin1);
+        tables(idsB, keepB, B.unitEdgeRange, plan.prefix2, plan.begin2);
+        plan.liveUnits1 = (long long)idsA.size(); plan.keptUnits1 = (long long)plan.begin1.size();
+        plan.liveUnits2 = (long long)idsB.size(); plan.keptUnits2 = (long long)plan.begin2.size();
+    }
+
+    // Step 4 (only when culling): drop a cull that keeps over 80% of edges, then point the launch params at the kept-unit tables.
+    void SpatialJoinRenderer::applyCullToLaunch(JoinSide& A, JoinSide& B, CullPlan& plan)
+    {
+        // Keeping most edges anyway is not worth the per-ray unit lookup in
+        // raygen: trace every edge instead.
+        if (plan.doCull && !plan.force && (long long)(plan.prefix1.back() + plan.prefix2.back()) > 0.8 * plan.totalEdges) {
+            plan.doCull = false;
+            plan.offReason = "kept more than 80% of edges";
+        }
+        if (plan.doCull && plan.onGpu) {
+            launchParams.cullPrefix1 = A.gpuCull.devPrefix();
+            launchParams.cullBegin1 = A.gpuCull.devBegin();
+            launchParams.cullUnits1 = (int)plan.keptUnits1;
+            launchParams.cullPrefix2 = B.gpuCull.devPrefix();
+            launchParams.cullBegin2 = B.gpuCull.devBegin();
+            launchParams.cullUnits2 = (int)plan.keptUnits2;
+            launchParams.numUniqueEdges1 = plan.prefix1.back();
+            launchParams.numUniqueEdges2 = plan.prefix2.back();
+        } else if (plan.doCull) {
+            // Grow-only buffers: per-query free/alloc of these was
+            // occasionally very slow.
+            auto uploadInts = [](CUDABuffer& buf, const std::vector<int>& v) {
+                const size_t bytes = std::max<size_t>(1, v.size()) * sizeof(int);
+                if (buf.d_ptr == nullptr || buf.sizeInBytes < bytes) {
+                    if (buf.d_ptr) buf.free();
+                    buf.alloc(bytes + bytes / 2);
+                }
+                if (!v.empty())
+                    CUDA_CHECK(MemcpyAsync((void*)buf.d_ptr, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
+            };
+            uploadInts(cullPrefixBuf1, plan.prefix1);
+            uploadInts(cullPrefixBuf2, plan.prefix2);
+            uploadInts(cullBeginBuf1, plan.begin1);
+            uploadInts(cullBeginBuf2, plan.begin2);
+            launchParams.cullPrefix1 = (int*)cullPrefixBuf1.d_pointer();
+            launchParams.cullBegin1 = (int*)cullBeginBuf1.d_pointer();
+            launchParams.cullUnits1 = (int)plan.begin1.size();
+            launchParams.cullPrefix2 = (int*)cullPrefixBuf2.d_pointer();
+            launchParams.cullBegin2 = (int*)cullBeginBuf2.d_pointer();
+            launchParams.cullUnits2 = (int)plan.begin2.size();
+            launchParams.numUniqueEdges1 = plan.prefix1.back();
+            launchParams.numUniqueEdges2 = plan.prefix2.back();
+        }
+    }
+
+    // Prints the cull line of the log: kept units and edges per side, or why culling is off.
+    void SpatialJoinRenderer::logCull(const JoinSide& A, const JoinSide& B, const CullPlan& plan, double seconds)
+    {
+        if (plan.doCull)
+            std::cout << "#spatial join: cull (" << (plan.onGpu ? "GPU" : "CPU") << "): kept " << plan.keptUnits1 << "/" << plan.liveUnits1 << " set-A units ("
+                       << launchParams.numUniqueEdges1 << "/" << A.edgeIndexBuffer.size << " edges), "
+                       << plan.keptUnits2 << "/" << plan.liveUnits2 << " set-B units (" << launchParams.numUniqueEdges2
+                       << "/" << B.edgeIndexBuffer.size << " edges), took " << seconds << " seconds" << std::endl;
+        else
+            std::cout << "#spatial join: cull: off (" << plan.offReason << "), tracing all edges" << std::endl;
+    }
+
     // Trace the edges of each set against the other set's IAS and collect
     // unique (A, B) object pairs. bt: set B's build in this query, if any.
     void SpatialJoinRenderer::joinResident(bool isSelfJoin, const std::string& dumpPairsCsvPath, const BuildTimes& bt)
@@ -55,10 +226,7 @@ namespace rtspatial3d {
         JoinSide& B = isSelfJoin ? sideA : sideB;
 
         launchParams.vertexBuffer1 = (vec3f*)A.mergedVertexBuffer.d_pointer();
-        launchParams.indexBuffer1 = (vec3i*)A.mergedIndexBuffer.d_pointer();
-        launchParams.triangleToMeshId1 = (int*)A.triangleToMeshIdBuffer.d_pointer();
         launchParams.numVertices1 = A.mergedVertexBuffer.size;
-        launchParams.numTriangles1 = A.mergedIndexBuffer.size;
         launchParams.numMeshes1 = A.numLive;
         launchParams.traversable1 = A.ias;
         launchParams.batchOffset1 = (int*)A.batchOffsetBuffer.d_pointer();
@@ -68,10 +236,7 @@ namespace rtspatial3d {
         launchParams.numUniqueEdges1 = (int)A.edgeIndexBuffer.size;
 
         launchParams.vertexBuffer2 = (vec3f*)B.mergedVertexBuffer.d_pointer();
-        launchParams.indexBuffer2 = (vec3i*)B.mergedIndexBuffer.d_pointer();
-        launchParams.triangleToMeshId2 = (int*)B.triangleToMeshIdBuffer.d_pointer();
         launchParams.numVertices2 = B.mergedVertexBuffer.size;
-        launchParams.numTriangles2 = B.mergedIndexBuffer.size;
         launchParams.numMeshes2 = B.numLive;
         launchParams.traversable2 = B.ias;
         launchParams.batchOffset2 = (int*)B.batchOffsetBuffer.d_pointer();
@@ -102,150 +267,18 @@ namespace rtspatial3d {
         // ---- unit culling (cull.h): trace only edges of units whose box
         // overlaps the other side's culling index ----
         auto tCullStart = Clock::now();
+        // launchParams persists across queries: clear the previous query's
+        // cull tables, so raygen traces every edge unless this query culls
         launchParams.cullPrefix1 = launchParams.cullBegin1 = nullptr;
         launchParams.cullPrefix2 = launchParams.cullBegin2 = nullptr;
         launchParams.cullUnits1 = launchParams.cullUnits2 = 0;
-        const bool anyPartitioned = A.partitioned || B.partitioned;
-        // RTSJ_CULL_FORCE=1: cull even without partitioned objects or enough
-        // edges, and ignore the 80% rule below.
-        const bool cullForce = std::getenv("RTSJ_CULL_FORCE") && std::atoi(std::getenv("RTSJ_CULL_FORCE")) != 0;
-        // Small joins sit at the fixed launch-cost floor, so dropping rays
-        // cannot pay for the cull kernels: only cull above
-        // RTSJ_CULL_MIN_EDGES total edges (default 10M).
-        const long long cullMinEdges = std::getenv("RTSJ_CULL_MIN_EDGES") ? std::atoll(std::getenv("RTSJ_CULL_MIN_EDGES")) : 10000000LL;
-        const long long totalEdges = (long long)A.edgeIndexBuffer.size + (long long)B.edgeIndexBuffer.size;
-        const bool bigEnough = totalEdges >= cullMinEdges;
-        bool doCull = cullEnabledFromEnv() && A.cullValid && B.cullValid && ((anyPartitioned && bigEnough) || cullForce);
-        const bool cullOnGpu = cullGpuEnabledFromEnv();
-        std::vector<JoinSide*> sides = {&A};
-        if (&B != &A) sides.push_back(&B);
-        for (JoinSide* sp : sides) {
-            JoinSide& s = *sp;
-            if (doCull && (s.cullDirty || s.cullPending)) {
-                // first culled query after an insert/remove: sync the changed
-                // part of the side's culling index, or rebuild it
-                auto tRefresh = Clock::now();
-                const size_t changed = s.cullUpdate.nodes.size() + s.cullUpdate.items.size();
-                const bool rebuild = s.cullDirty || !syncCull(s);
-                if (rebuild) refreshCull(s);
-                std::cout << "#spatial join: cull index " << (rebuild ? "rebuild" : "incremental sync")
-                           << " after incremental update (set " << s.label() << (rebuild ? "" : ", " + std::to_string(changed) + " changed nodes/items")
-                           << ", tree depth " << s.cullBvh.depth()
-                           << ") took " << std::chrono::duration<double>(Clock::now() - tRefresh).count()
-                           << " seconds" << std::endl;
-            }
-            // not uploaded yet: upload lazily
-            if (doCull && cullOnGpu && s.gpuCull.numUnits() != (int)s.units.size())
-                uploadGpuCull(s.gpuCull, s.cullBvh, s.unitBoxes, s.unitEdgeRange);
-        }
-        const char* cullOffReason = !cullEnabledFromEnv() ? "RTSJ_CULL=0"
-                                  : !(A.cullValid && B.cullValid) ? "index invalidated by an incremental update"
-                                  : !anyPartitioned ? "no partitioned objects, the IAS already tests object boxes"
-                                  : !bigEnough ? "fewer edges than RTSJ_CULL_MIN_EDGES, the launch is at its fixed floor"
-                                  : "";
-        long long keptUnits1 = 0, keptUnits2 = 0, liveUnits1 = 0, liveUnits2 = 0;
-        std::vector<int> prefix1(1, 0), begin1, prefix2(1, 0), begin2;
-        if (doCull && cullOnGpu) {
-            // GPU path (cull_gpu.h): one thread per unit tests its box against
-            // the other side's BoxBVH; a prefix sum over kept units' edge
-            // counts gives the raygen table. Only the totals return to host.
-            int k1 = 0, k2 = 0;
-            const long long e1 = A.gpuCull.cull(B.gpuCull, k1);
-            const long long e2 = isSelfJoin ? e1 : B.gpuCull.cull(A.gpuCull, k2);
-            if (isSelfJoin) k2 = k1;
-            keptUnits1 = k1; keptUnits2 = k2;
-            liveUnits1 = A.gpuCull.numUnits(); liveUnits2 = B.gpuCull.numUnits();
-            prefix1.back() = (int)e1;
-            prefix2.back() = (int)e2;
-            if (std::getenv("RTSJ_CULL_VERIFY")) {
-                // compare against the CPU path: same per-unit traced counts
-                // (removed units have empty boxes and edge ranges either way)
-                auto all = [](const JoinSide& s) { std::vector<int> ids(s.units.size()); for (int u = 0; u < (int)ids.size(); u++) ids[u] = u; return ids; };
-                const std::vector<int> idsA = all(A), idsB = all(B);
-                const std::vector<char> keepA = cullUnits(A.unitBoxes, idsA, B.cullBvh);
-                const std::vector<char> keepB = cullUnits(B.unitBoxes, idsB, A.cullBvh);
-                std::vector<int> gA, gB;
-                A.gpuCull.downloadCounts(gA);
-                B.gpuCull.downloadCounts(gB);
-                long long bad = 0;
-                for (size_t u = 0; u < idsA.size(); u++)
-                    bad += gA[u] != (keepA[u] ? (int)(A.unitEdgeRange[u].second - A.unitEdgeRange[u].first) : 0);
-                for (size_t u = 0; u < idsB.size(); u++)
-                    bad += gB[u] != (keepB[u] ? (int)(B.unitEdgeRange[u].second - B.unitEdgeRange[u].first) : 0);
-                std::cout << "#spatial join: cull verify (GPU vs CPU): " << bad << " mismatching units" << std::endl;
-            }
-        } else if (doCull) {
-            const std::vector<int> idsA = liveUnits(A);
-            const std::vector<int> idsB = isSelfJoin ? idsA : liveUnits(B);
-            const std::vector<char> keepA = cullUnits(A.unitBoxes, idsA, B.cullBvh);
-            const std::vector<char> keepB = cullUnits(B.unitBoxes, idsB, A.cullBvh);
-
-            // kept units -> (ray-index prefix, first edge id) tables
-            auto tables = [](const std::vector<int>& ids, const std::vector<char>& keep,
-                             const std::vector<std::pair<size_t, size_t>>& range,
-                             std::vector<int>& prefix, std::vector<int>& begin) {
-                prefix.assign(1, 0);
-                begin.clear();
-                for (size_t k = 0; k < ids.size(); k++) {
-                    const auto& r = range[ids[k]];
-                    if (!keep[k] || r.second == r.first) continue;
-                    begin.push_back((int)r.first);
-                    prefix.push_back(prefix.back() + (int)(r.second - r.first));
-                }
-            };
-            tables(idsA, keepA, A.unitEdgeRange, prefix1, begin1);
-            tables(idsB, keepB, B.unitEdgeRange, prefix2, begin2);
-            liveUnits1 = (long long)idsA.size(); keptUnits1 = (long long)begin1.size();
-            liveUnits2 = (long long)idsB.size(); keptUnits2 = (long long)begin2.size();
-        }
-        // Keeping most edges anyway is not worth the per-ray unit lookup in
-        // raygen: trace every edge instead.
-        if (doCull && !cullForce && (long long)(prefix1.back() + prefix2.back()) > 0.8 * totalEdges) {
-            doCull = false;
-            cullOffReason = "kept more than 80% of edges";
-        }
-        if (doCull && cullOnGpu) {
-            launchParams.cullPrefix1 = A.gpuCull.devPrefix();
-            launchParams.cullBegin1 = A.gpuCull.devBegin();
-            launchParams.cullUnits1 = (int)keptUnits1;
-            launchParams.cullPrefix2 = B.gpuCull.devPrefix();
-            launchParams.cullBegin2 = B.gpuCull.devBegin();
-            launchParams.cullUnits2 = (int)keptUnits2;
-            launchParams.numUniqueEdges1 = prefix1.back();
-            launchParams.numUniqueEdges2 = prefix2.back();
-        } else if (doCull) {
-            // Grow-only buffers: per-query free/alloc of these was
-            // occasionally very slow.
-            auto uploadInts = [](CUDABuffer& buf, const std::vector<int>& v) {
-                const size_t bytes = std::max<size_t>(1, v.size()) * sizeof(int);
-                if (buf.d_ptr == nullptr || buf.sizeInBytes < bytes) {
-                    if (buf.d_ptr) buf.free();
-                    buf.alloc(bytes + bytes / 2);
-                }
-                if (!v.empty())
-                    CUDA_CHECK(MemcpyAsync((void*)buf.d_ptr, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
-            };
-            uploadInts(cullPrefixBuf1, prefix1);
-            uploadInts(cullPrefixBuf2, prefix2);
-            uploadInts(cullBeginBuf1, begin1);
-            uploadInts(cullBeginBuf2, begin2);
-            launchParams.cullPrefix1 = (int*)cullPrefixBuf1.d_pointer();
-            launchParams.cullBegin1 = (int*)cullBeginBuf1.d_pointer();
-            launchParams.cullUnits1 = (int)begin1.size();
-            launchParams.cullPrefix2 = (int*)cullPrefixBuf2.d_pointer();
-            launchParams.cullBegin2 = (int*)cullBeginBuf2.d_pointer();
-            launchParams.cullUnits2 = (int)begin2.size();
-            launchParams.numUniqueEdges1 = prefix1.back();
-            launchParams.numUniqueEdges2 = prefix2.back();
-        }
+        CullPlan cull = decideCull(A, B);
+        syncCullIndexes(A, B, cull);
+        if (cull.doCull && cull.onGpu) runCullGpu(A, B, isSelfJoin, cull);
+        else if (cull.doCull) runCullCpu(A, B, isSelfJoin, cull);
+        if (cull.doCull) applyCullToLaunch(A, B, cull);
         std::chrono::duration<double> cullDuration = Clock::now() - tCullStart;
-        if (doCull)
-            std::cout << "#spatial join: cull (" << (cullOnGpu ? "GPU" : "CPU") << "): kept " << keptUnits1 << "/" << liveUnits1 << " set-A units ("
-                       << launchParams.numUniqueEdges1 << "/" << A.edgeIndexBuffer.size << " edges), "
-                       << keptUnits2 << "/" << liveUnits2 << " set-B units (" << launchParams.numUniqueEdges2
-                       << "/" << B.edgeIndexBuffer.size << " edges), took " << cullDuration.count() << " seconds" << std::endl;
-        else
-            std::cout << "#spatial join: cull: off (" << cullOffReason << "), tracing all edges" << std::endl;
+        logCull(A, B, cull, cullDuration.count());
 
         // Result table alloc + reset and the launch-params upload; synced so
         // the reset is not absorbed into the launch time below.
@@ -328,7 +361,8 @@ namespace rtspatial3d {
                    << "s, postprocess: " << postprocessDuration.count()
                    << "s, TOTAL: " << total << "s" << std::endl;
 
-        // optional CSV dump of matched pairs by name, for cross-checking
+        // optional CSV dump of matched pairs by name, for cross-checking;
+        // skipped (no file) if either side has fewer names than object ids
         if (!dumpPairsCsvPath.empty() &&
             (int)A.names.size() >= A.numObjectIds() && (int)B.names.size() >= B.numObjectIds()) {
             std::ofstream csv(dumpPairsCsvPath);

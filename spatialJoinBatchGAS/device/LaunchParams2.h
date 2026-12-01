@@ -14,7 +14,7 @@
 // limitations under the License.                                           //
 // ======================================================================== //
 
-// Modified for 3D-RTSJ, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
+// Modified for 3DFast, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
 
 #pragma once
 
@@ -35,11 +35,8 @@ namespace rtspatial3d {
     OptixTraversableHandle traversable2;
 
     vec3f* vertexBuffer1;
-    vec3i* indexBuffer1;
-    int* triangleToMeshId1; // owning object id per triangle
 
     int numVertices1;
-    int numTriangles1;
     int numMeshes1;
 
     // Unique edges of set A (SpatialJoinRenderer::extractUniqueEdges()):
@@ -61,11 +58,8 @@ namespace rtspatial3d {
     int* flatBatchObjectIds2;
 
     vec3f* vertexBuffer2;
-    vec3i* indexBuffer2;
-    int* triangleToMeshId2; // owning object id per triangle
 
     int numVertices2;
-    int numTriangles2;
     int numMeshes2;
 
     vec2i* edgeIndexBuffer2;

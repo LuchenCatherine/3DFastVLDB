@@ -14,7 +14,7 @@
 // limitations under the License.                                           //
 // ======================================================================== //
 
-// Modified for 3D-RTSJ, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
+// Modified for 3DFast, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
 
 // OptiX setup (context, module, programs, pipeline, SBT), the constructor
 // (reads RTSJ_* overrides) and the ray-tracing launch.

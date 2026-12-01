@@ -21,7 +21,7 @@ The code is in git, but several things the experiments need are untracked.
 1. **Code.** Commit the working tree on the 4090 (`git status` should be clean apart from untracked data), then `git clone` or `git pull` on the new machine. Uncommitted source changes would otherwise be lost, and the logs would no longer match a commit.
 2. **Input meshes:** `models/`, about 35 GB, untracked:
    ```bash
-   rsync -a --info=progress2 4090host:3D-RTSJ/models/ 3D-RTSJ/models/
+   rsync -a --info=progress2 4090host:3DFast/models/ 3DFast/models/
    ```
    Some inputs cannot be regenerated, so they must be copied: the 100-block sets `generated-tissue-block*`, and Pierce's MICrONS and sphere `.pre`/OBJ files from Pierce's benchmark harness (see `README.md`, *Inputs*).
 3. **Parsers.** These live in the untracked `paper_experiments/` (see `README.md`, *From logs to numbers*). Copy at least the folders listed there, or parse the logs on the 4090 machine instead.
@@ -30,7 +30,7 @@ The code is in git, but several things the experiments need are untracked.
 ## 3. Build
 
 ```bash
-cd 3D-RTSJ && mkdir -p build && cd build
+cd 3DFast && mkdir -p build && cd build
 cmake ..                       # prints "rtsjCullGpu: sm_120" on an RTX 5090
 make -j mainPaperBatchGAS cpu_join
 ```
@@ -42,7 +42,7 @@ Smoke test (after step 4): `REPS=1 RESULTS=/tmp/try CFGS=default ../spatialJoinB
 ## 4. Calibrate the machine constants (first, about 5 minutes)
 
 ```bash
-cd 3D-RTSJ/spatialJoinBatchGAS/scripts
+cd 3DFast/spatialJoinBatchGAS/scripts
 ./calibrate.sh
 ```
 
@@ -65,7 +65,7 @@ The binary itself reads `RTSJ_KSTAR_C`, `RTSJ_KSTAR_D` and `RTSJ_KSTAR_B1` (s/tr
 
 ```bash
 ./prepare_data.sh                                   # derived inputs, once
-RESULTS=3D-RTSJ/results/rtx5090_$(date +%F) ./run_all.sh
+RESULTS=3DFast/results/rtx5090_$(date +%F) ./run_all.sh
 ```
 
 This takes most of a day with `REPS=3`. It is resumable: rerun with the same `RESULTS` to finish an interrupted run. Keep the machine otherwise idle; the scripts wait for an idle GPU and a load average ≤ 2.

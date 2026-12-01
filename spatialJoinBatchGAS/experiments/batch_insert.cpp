@@ -45,17 +45,15 @@ namespace rtspatial3d {
     if (const char* w = std::getenv("RTSJ_UPDATE_WARMUP")) { warm.emplace_back(); warm.back().addTriangleMesh(w); }
     auto warmUp = [&](SpatialJoinRenderer* r) {
         for (size_t i = 0; i < warm.size(); i++) {
-            r->appendObject(Set::A, warm[i], (int)(base.size() + i));
-            r->addObject(Set::A, warm[i]);
+            r->insertObject(Set::A, warm[i]);
         }
     };
-    const int firstId = (int)(base.size() + warm.size());
 
     SpatialJoinRenderer *batchRenderer = new SpatialJoinRenderer();
     batchRenderer->render(base, launchDim);
     warmUp(batchRenderer);
     auto tBatchStart = std::chrono::high_resolution_clock::now();
-    batchRenderer->addObjects(Set::A, ins, firstId);
+    batchRenderer->insertObjects(Set::A, ins);
     auto tBatchEnd = std::chrono::high_resolution_clock::now();
     std::cout << "#batch-insert: BATCH path wall-clock = "
                << std::chrono::duration<double>(tBatchEnd - tBatchStart).count() << "s" << std::endl;
@@ -65,8 +63,7 @@ namespace rtspatial3d {
     warmUp(loopRenderer);
     auto tLoopStart = std::chrono::high_resolution_clock::now();
     for (size_t i = 0; i < ins.size(); i++) {
-        loopRenderer->appendObject(Set::A, ins[i], firstId + (int)i);
-        loopRenderer->addObject(Set::A, ins[i]);
+        loopRenderer->insertObject(Set::A, ins[i]);
     }
     auto tLoopEnd = std::chrono::high_resolution_clock::now();
     std::cout << "#batch-insert: LOOP path wall-clock (K sequential single-object calls) = "

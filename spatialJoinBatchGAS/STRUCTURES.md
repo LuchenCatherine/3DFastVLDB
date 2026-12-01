@@ -12,7 +12,7 @@
 | **对象 id** `obj` | 每侧各自从 0 开始 | 一个输入模型 | build：排序后的文件顺序；insert：`numObjectIds()` | 不复用，留空位 |
 | **unit id** `u` | 每侧各自从 0 开始 | 小对象 = 1 个 unit；大对象切成多个 piece | build：按对象顺序；insert：追加到末尾 | 不复用，边区间置 {0,0} |
 | **batch id** `b` | 每侧，= grouper leaf 下标 = IAS instanceId | 一组 unit，一个 GAS | build：bulkLoad；insert：追加或分裂 | swap-with-last，**会变** |
-| **slot** `k` | batch 内，0..M-1 | batch 里第 k 个 unit = GAS 第 k 个 build input = `optixGetSbtGASIndex()` | 按 `leaf.objectIndices` 的顺序 | leaf 变了就重建 GAS |
+| **slot** `k` | batch 内，0..M-1 | batch 里第 k 个 unit = GAS 第 k 个 build input = `optixGetSbtGASIndex()` | 按 `leaf.unitIndices` 的顺序 | leaf 变了就重建 GAS |
 | **edge id** `e` | 每侧边缓冲的下标 | 一条去重后的边 = 一条射线 | 按对象、再按 unit 连续存放 | 左移压缩，**后面的都会变** |
 
 互相换算：
@@ -20,7 +20,7 @@
 ```
 unit  → 对象     s.units[u].objectId
 对象  → unit     s.objectUnits[obj]                 （空 = 已删除）
-batch → unit     s.grouper.leaves[b].objectIndices  （名字叫 objectIndices，存的是 unit id）
+batch → unit     s.grouper.leaves[b].unitIndices
 (batch, slot) → 对象   flatBatchObjectIds[batchOffset[b] + k]   （any-hit 用）
 对象  → 边       s.objEdgeRange[obj]  = [begin, end)
 unit  → 边       s.unitEdgeRange[u]   = [begin, end)
@@ -83,10 +83,9 @@ int numPartitioned; double seconds;
 | 基本 | `isB`, `built`, `numLive`, `names` | | `numObjectIds()` = `vertexBuffers.size()`（含已删除） |
 | **GAS 输入** | `vertexBuffers`, `indexBuffers` | 对象 id | 每个对象一块；删除时 free，位置保留 |
 | **射线侧缓冲** | `mergedVertexBuffer` | 全局顶点号 | 所有对象的顶点拼接；**从不压缩** |
-| | `mergedIndexBuffer`, `triangleToMeshIdBuffer` | 全局三角形号 | **死代码**（设备端不读，待办 3） |
 | | `edgeIndexBuffer` (vec2i), `edgeToMeshIdBuffer` | edge id | 一条边一条射线；删除时左移压缩 |
-| | `mergedVertexCapacity`, `mergedTriangleCapacity`, `edgeCapacity` | | 实际分配的元素数，insert 按 1.25 倍增长 |
-| | `objTriangleRange`, `objEdgeRange` | 对象 id | [begin, end)；删除时置 {0,0}，后面的前移 |
+| | `mergedVertexCapacity`, `edgeCapacity` | | 实际分配的元素数，insert 按 1.25 倍增长 |
+| | `objEdgeRange` | 对象 id | [begin, end)；删除时置 {0,0}，后面的前移 |
 | **unit** | `units`, `unitBoxes`, `unitTriangles` | unit id | |
 | | `objectUnits` | 对象 id | 对象的 unit 列表；**空 = 已删除** |
 | | `objectGroup` | 对象 id | 分组 |
@@ -107,7 +106,7 @@ int numPartitioned; double seconds;
 | | `cullPending`, `cullUpdate`, `cullFirstNewUnit` | | 增量改动，等下次查询时 syncCull |
 | | `partitioned` | | 有任何切分过的对象（cull 的前提之一） |
 | touch | `touchIndex`, `touchIndexValid` | | 默认关闭 |
-| insert 交接 | `pendingInserts` | 对象 id → PendingInsert | appendObjects 存，stageObject 取 |
+| insert 交接 | `pendingInserts` | 对象 id → PendingInsert | updateRayBuffersForInsert 存（insertObject/insertObjects 的第一步），stageObject 取 |
 
 ### JoinSide::PendingInsert
 ```cpp
@@ -133,7 +132,7 @@ long long leafTriangleCapacity;        // 每个 leaf 最多几个三角形（in
 ### SpatialGrouper::Leaf
 ```cpp
 AABB bbox;
-std::vector<int> objectIndices;   // ⚠ 存的是 unit id；顺序 = slot 顺序 = GAS build input 顺序
+std::vector<int> unitIndices;     // unit id；顺序 = slot 顺序 = GAS build input 顺序
 long long triangleCount;
 int owner = -1;                   // ≥0：只装这个大对象的 piece（owned）；-1：shared
 int group = -1;
@@ -185,7 +184,6 @@ int maxDepth; size_t removedItems;
 | `edgeIndexBuffer1`, `edgeToMeshId1`, `numUniqueEdges1` | 边缓冲 | 射线 + 所属对象；cull 时 num = 保留的边数 |
 | `batchOffset1`, `flatBatchObjectIds1` | flat 表 | any-hit 查被命中的对象 |
 | `cullPrefix1`, `cullBegin1`, `cullUnits1` | `gpuCull` 的输出 | 非空时射线号要先经过 `culledEdgeId` 换算成 edge id |
-| `indexBuffer1`, `triangleToMeshId1`, `numTriangles1` | 死链 | 设备端不读 |
 
 共用：
 ```cpp

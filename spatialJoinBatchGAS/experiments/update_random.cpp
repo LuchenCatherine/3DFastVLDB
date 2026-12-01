@@ -79,11 +79,9 @@ namespace rtspatial3d {
     };
 
     std::vector<double> insTimes, delTimes;
-    int nextId = nA;
     for (size_t i = 0; i < insModels.size(); i++) {
         auto t0 = std::chrono::high_resolution_clock::now();
-        sjrenderer->appendObject(Set::A, insModels[i], nextId++);
-        sjrenderer->addObject(Set::A, insModels[i]);
+        sjrenderer->insertObject(Set::A, insModels[i]);
         const double dt = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
         insTimes.push_back(dt);
         std::cout << "#update-random: INSERT " << i << " " << dt << std::endl;

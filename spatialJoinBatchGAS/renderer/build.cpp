@@ -73,14 +73,14 @@ namespace rtspatial3d {
     {
         for (auto* v : {&s.vertexBuffers, &s.indexBuffers, &s.gasBuffers})
             for (CUDABuffer& b : *v) b.free();
-        for (CUDABuffer* b : {&s.mergedVertexBuffer, &s.mergedIndexBuffer, &s.triangleToMeshIdBuffer,
+        for (CUDABuffer* b : {&s.mergedVertexBuffer,
                               &s.edgeIndexBuffer, &s.edgeToMeshIdBuffer, &s.iasBuffer,
                               &s.batchOffsetBuffer, &s.flatBatchObjectIdsBuffer})
             b->free();
         s.vertexBuffers.clear(); s.indexBuffers.clear(); s.gasBuffers.clear(); s.traversables.clear();
         s.ias = 0;
-        s.mergedVertexCapacity = s.mergedTriangleCapacity = s.edgeCapacity = 0;
-        s.objTriangleRange.clear(); s.objEdgeRange.clear();
+        s.mergedVertexCapacity = s.edgeCapacity = 0;
+        s.objEdgeRange.clear();
         s.units.clear(); s.unitBoxes.clear(); s.unitTriangles.clear();
         s.objectUnits.clear(); s.objectGroup.clear();
         s.grouper = SpatialGrouper();
@@ -125,14 +125,10 @@ namespace rtspatial3d {
         std::cout << "#spatial join: preprocess: upload (H2D transfer, " << set << ") took " << bt.upload << " seconds" << std::endl;
 
         auto tMerge = Clock::now();
-        mergeMesh(models, s.mergedVertexBuffer, s.mergedIndexBuffer, s.triangleToMeshIdBuffer);
-        // mergeMesh() allocates an exact fit and lays objects out
+        mergeVertices(models, s.mergedVertexBuffer);
+        // mergeVertices() allocates an exact fit and lays objects out
         // contiguously in input order
         s.mergedVertexCapacity = s.mergedVertexBuffer.size;
-        s.mergedTriangleCapacity = s.mergedIndexBuffer.size;
-        s.objTriangleRange.reserve(models.size());
-        for (size_t m = 0, off = 0; m < models.size(); off += models[m].index.size(), m++)
-            s.objTriangleRange.emplace_back(off, off + models[m].index.size());
         bt.merge = sec(tMerge, Clock::now());
         std::cout << "#spatial join: preprocess: mergeMesh (CPU: flatten to single triangle rep + object mapping, " << set << ") took "
                    << bt.merge << " seconds" << std::endl;
@@ -146,8 +142,10 @@ namespace rtspatial3d {
             s.edgeIndexBuffer.alloc_and_upload(edgeIndices);
             s.edgeToMeshIdBuffer.alloc_and_upload(edgeToMeshId);
             s.edgeCapacity = s.edgeIndexBuffer.size;
+            size_t numTriangles = 0;
+            for (const TriangleMesh& m : models) numTriangles += m.index.size();
             std::cout << "#spatial join: [extractUniqueEdges] " << set << ": " << edgeIndices.size()
-                       << " unique edges (raw would be " << (3 * s.mergedIndexBuffer.size) << ")" << std::endl;
+                       << " unique edges (raw would be " << (3 * numTriangles) << ")" << std::endl;
         }
         bt.edgeDedup = sec(tEdge, Clock::now());
         std::cout << "#spatial join: preprocess: extractUniqueEdges (CPU: OpenMP dedup + H2D upload, " << set << ") took "
@@ -220,6 +218,7 @@ namespace rtspatial3d {
                    << "s, merge: " << bt.merge
                    << "s, edge-dedup: " << bt.edgeDedup
                    << "s, accel-build: " << bt.accelBuild
+                   << "s, cull-index: " << bt.cullIndex
                    << "s, " << (s.isB ? "TOTAL build" : "TOTAL render()") << ": " << bt.total << "s" << std::endl;
         return bt;
     }
@@ -229,7 +228,7 @@ namespace rtspatial3d {
     // batches they touched.
     void SpatialJoinRenderer::rebuildLeafGAS(JoinSide& s, int leafIdx)
     {
-        const auto& unitIndices = s.grouper.leaves[leafIdx].objectIndices; // unit ids
+        const auto& unitIndices = s.grouper.leaves[leafIdx].unitIndices;
         const int M = (int)unitIndices.size();
 
         std::vector<OptixBuildInput> triangleInputs(M);
@@ -302,7 +301,7 @@ namespace rtspatial3d {
         for (int leafIdx = 0; leafIdx < (int)dirty.size(); leafIdx++) {
             if (!dirty[leafIdx]) continue;
             rebuilt[0] += 1;
-            rebuilt[1] += (long long)s.grouper.leaves[leafIdx].objectIndices.size();
+            rebuilt[1] += (long long)s.grouper.leaves[leafIdx].unitIndices.size();
             rebuilt[2] += s.grouper.leaves[leafIdx].triangleCount;
             rebuildLeafGAS(s, leafIdx);
         }
@@ -320,7 +319,7 @@ namespace rtspatial3d {
         for (int b = 0; b < numBatches; b++) {
             batchOffset[b] = (int)flatParentIds.size();
             // the any-hit program resolves hits to OBJECT ids
-            for (int unitId : s.grouper.leaves[b].objectIndices) flatParentIds.push_back(s.units[unitId].objectId);
+            for (int unitId : s.grouper.leaves[b].unitIndices) flatParentIds.push_back(s.units[unitId].objectId);
         }
         s.batchOffsetBuffer.free();
         s.flatBatchObjectIdsBuffer.free();
@@ -362,17 +361,16 @@ namespace rtspatial3d {
 
         auto tGroupStart = std::chrono::high_resolution_clock::now();
 
-        // ---- choose the capacities. Default (no RTSJ_BATCH_CAPACITY
-        // override): Eq. kstar for shared batches (whole small objects, over
-        // the unpartitioned objects) and Eq. kstar-own per partitioned object
-        // for its owned batches. A fixed K applies to both. BATCH_TRIANGLE_CAP bounds a batch's triangles on top (a
-        // single unit over the cap still gets its own batch). ----
-        int fixedCapacity = s.sbtCapacity;
-        int ownedK = fixedCapacity;
+        // ---- Batch capacities (max units per batch). Shared batches hold
+        // small objects (one unit each), capacity sharedK = Eq. kstar; owned
+        // batches hold one partitioned object's pieces, capacity Eq.
+        // kstar-own per object (ownedCap). RTSJ_BATCH_CAPACITY fixes both
+        // (value in s.sbtCapacity); RTSJ_OWNED_CAPACITY fixes owned only. ----
         const bool autoKStarUsed = !s.capacityFromEnv;
         const bool batchPerObject = batchPerObjectFromEnv();
-        // units of unpartitioned objects (shared batches) and of partitioned
-        // ones (owned batches)
+        const bool ownedFromEnv = s.ownedCapacityFromEnv > 0;
+
+        // small objects (shared batches); units are contiguous per object
         long long totalTris = 0, sharedUnits = 0, sharedTris = 0;
         for (long long t : objTriangleCounts) totalTris += t;
         for (int u = 0; u < N;) {
@@ -382,18 +380,19 @@ namespace rtspatial3d {
             u = v;
         }
         const bool anyOwned = sharedUnits < N;
-        if (autoKStarUsed) {
-            // a side without small objects keeps Eq. kstar over all units as
-            // its shared capacity (used if a small object is inserted later)
-            fixedCapacity = (batchPerObject && sharedUnits > 0)
+
+        // sharedK: the fixed K, else Eq. kstar over the small objects. A side
+        // with no small objects still needs it for small objects inserted
+        // later, so it is estimated from all units.
+        int sharedK = s.sbtCapacity;
+        if (autoKStarUsed)
+            sharedK = (batchPerObject && sharedUnits > 0)
                 ? kStar(sharedUnits, (double)sharedTris / sharedUnits, s.expectedUpdates)
                 : kStar(N, (double)totalTris / N, s.expectedUpdates);
-        }
-        const bool ownedFromEnv = s.ownedCapacityFromEnv > 0;
-        if (ownedFromEnv) ownedK = s.ownedCapacityFromEnv;
-        s.ownedCapacity = ownedK;
+
+        s.ownedCapacity = ownedFromEnv ? s.ownedCapacityFromEnv : s.sbtCapacity; // read by inserts
         s.autoCapacity = autoKStarUsed;
-        s.grouper = makeGrouper(fixedCapacity);
+        s.grouper = makeGrouper(sharedK);
         SpatialGrouper& grouper = s.grouper;
         // Per-object batching (RTSJ_BATCH_PER_OBJECT, default 1): a
         // partitioned object's pieces are grouped only among themselves into
@@ -408,12 +407,12 @@ namespace rtspatial3d {
             auto ownedCap = [&](int u, int v) {
                 const int p = v - u;
                 int k;
-                if (ownedFromEnv) k = std::max(1, std::min(ownedK, p));
+                if (ownedFromEnv) k = std::max(1, std::min(s.ownedCapacityFromEnv, p));
                 else if (autoKStarUsed) {
                     long long t = 0;
                     for (int w = u; w < v; w++) t += objTriangleCounts[w];
                     k = ownedKStar(p, (double)t / p, s.expectedUpdates);
-                } else k = fixedCapacity;
+                } else k = sharedK;
                 ownedMin = std::min(ownedMin, k); ownedMax = std::max(ownedMax, k);
                 return k;
             };
@@ -428,7 +427,7 @@ namespace rtspatial3d {
                     SpatialGrouper local = makeGrouper(ownedCap(u, v));
                     local.bulkLoad(b, t);
                     for (auto& leaf : local.leaves) {
-                        for (int& id : leaf.objectIndices) id += u; // local -> global unit id
+                        for (int& id : leaf.unitIndices) id += u; // local -> global unit id
                         leaf.owner = units[u].objectId;
                         leaves.push_back(std::move(leaf));
                     }
@@ -444,10 +443,10 @@ namespace rtspatial3d {
                 std::vector<AABB> b;
                 std::vector<long long> t;
                 for (int u : members) { b.push_back(objBoxes[u]); t.push_back(objTriangleCounts[u]); }
-                SpatialGrouper local = makeGrouper(fixedCapacity);
+                SpatialGrouper local = makeGrouper(sharedK);
                 local.bulkLoad(b, t);
                 for (auto& leaf : local.leaves) {
-                    for (int& id : leaf.objectIndices) id = members[id];
+                    for (int& id : leaf.unitIndices) id = members[id];
                     leaf.group = kv.first;
                     leaves.push_back(std::move(leaf));
                 }
@@ -460,12 +459,12 @@ namespace rtspatial3d {
 
         int realizedMaxLeafSize = 0;
         for (const auto& leaf : grouper.leaves)
-            realizedMaxLeafSize = std::max(realizedMaxLeafSize, (int)leaf.objectIndices.size());
+            realizedMaxLeafSize = std::max(realizedMaxLeafSize, (int)leaf.unitIndices.size());
         growSbtCapacityIfNeeded(s, realizedMaxLeafSize);
 
         if (autoKStarUsed && batchPerObject)
             std::cout << "#spatial join: [buildBatchedGAS] capacities: shared "
-                      << (sharedUnits > 0 ? "K*=" + std::to_string(fixedCapacity) : std::string("none"))
+                      << (sharedUnits > 0 ? "K*=" + std::to_string(sharedK) : std::string("none"))
                       << ", owned " << (anyOwned ? "K*=" + std::to_string(ownedMin)
                                              + (ownedMax != ownedMin ? ".." + std::to_string(ownedMax) : std::string())
                                              + " (Eq. kstar-own, delta=" + std::to_string(machineConstants().delta) + ")"
@@ -475,7 +474,7 @@ namespace rtspatial3d {
         std::cout << "#spatial join: [buildBatchedGAS] grouped " << N << " objects into " << numBatches
                   << (batchPerObject ? " per-object" : "")
                   << " batches (" << groupModeLabel
-                  << " " << fixedCapacity
+                  << " " << sharedK
                   << ", realized max leaf=" << realizedMaxLeafSize << ") in "
                   << std::chrono::duration<double>(tGroupEnd - tGroupStart).count() << "s" << std::endl;
 
@@ -485,8 +484,8 @@ namespace rtspatial3d {
             long long minBatchTris = -1, maxBatchTris = 0;
             for (int b = 0; b < numBatches; b++) {
                 long long batchTris = 0;
-                for (int objIdx : grouper.leaves[b].objectIndices)
-                    batchTris += objTriangleCounts[objIdx];
+                for (int unitId : grouper.leaves[b].unitIndices)
+                    batchTris += objTriangleCounts[unitId];
                 totalTriangles += batchTris;
                 if (minBatchTris < 0 || batchTris < minBatchTris) minBatchTris = batchTris;
                 if (batchTris > maxBatchTris) maxBatchTris = batchTris;
@@ -499,17 +498,17 @@ namespace rtspatial3d {
 
         // ---- flat batch-membership tables for the any-hit program ----
         std::vector<int> batchOffset(numBatches);
-        std::vector<int> flatIds;
-        flatIds.reserve(N);
+        std::vector<int> flatUnitIds;
+        flatUnitIds.reserve(N);
         for (int b = 0; b < numBatches; b++) {
-            batchOffset[b] = (int)flatIds.size();
-            for (int objIdx : grouper.leaves[b].objectIndices) flatIds.push_back(objIdx);
+            batchOffset[b] = (int)flatUnitIds.size();
+            for (int unitId : grouper.leaves[b].unitIndices) flatUnitIds.push_back(unitId);
         }
         batchOffsetBuffer.alloc_and_upload(batchOffset);
         {
             // store each slot's parent object id, not its unit id
-            std::vector<int> flatParentIds(flatIds.size());
-            for (size_t k = 0; k < flatIds.size(); k++) flatParentIds[k] = units[flatIds[k]].objectId;
+            std::vector<int> flatParentIds(flatUnitIds.size());
+            for (size_t k = 0; k < flatUnitIds.size(); k++) flatParentIds[k] = units[flatUnitIds[k]].objectId;
             flatBatchObjectIdsBuffer.alloc_and_upload(flatParentIds);
         }
 
@@ -543,11 +542,11 @@ namespace rtspatial3d {
         // ---- fill build inputs and compute each batch's buffer sizes
         // (no allocation; that happens per wave below) ----
         for (int b = 0; b < numBatches; b++) {
-            const int M = (int)grouper.leaves[b].objectIndices.size();
+            const int M = (int)grouper.leaves[b].unitIndices.size();
             const int base = batchOffset[b];
             for (int k = 0; k < M; k++) {
                 const int flatIdx = base + k;
-                const Unit& unit = units[flatIds[flatIdx]];
+                const Unit& unit = units[flatUnitIds[flatIdx]];
                 const int objIdx = unit.objectId;
 
                 // a piece is a contiguous triangle range of its object's
@@ -577,6 +576,11 @@ namespace rtspatial3d {
             emitDescs[b].type   = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
             emitDescs[b].result = compactedSizeBuffer.d_pointer() + b * sizeof(uint64_t);
         }
+        // ---- device memory per triangle of a GAS rebuild, for inserts ----
+        // temp + 2 x output (the uncompacted output and its compacted copy
+        // coexist during compaction). Not used by build: inserts turn it into
+        // a per-batch triangle cap that fits in free memory
+        // (applyMemoryTriangleCap in update.cpp).
         {
             double bytes = 0, tris = 0;
             for (int b = 0; b < numBatches; b++) {
@@ -618,26 +622,27 @@ namespace rtspatial3d {
 
         int waveStart = 0;
         while (waveStart < numBatches) {
-            int we = waveStart;
+            // this wave = batches [waveStart, waveEnd); add batches until the
+            // batch-count cap or the memory budget is reached
+            int waveEnd = waveStart;
             size_t waveBytes = 0;
-            while (we < numBatches && (we - waveStart) < chunkBatchCap) {
-                size_t bBytes = bufferSizes[we].tempSizeInBytes + bufferSizes[we].outputSizeInBytes;
-                if (we > waveStart && waveBytes + bBytes > waveMemBudget) break;
+            while (waveEnd < numBatches && (waveEnd - waveStart) < chunkBatchCap) {
+                size_t bBytes = bufferSizes[waveEnd].tempSizeInBytes + bufferSizes[waveEnd].outputSizeInBytes;
+                if (waveEnd > waveStart && waveBytes + bBytes > waveMemBudget) break;
                 waveBytes += bBytes;
-                we++;
+                waveEnd++;
             }
-            if (we == waveStart) we = waveStart + 1; // always make progress, even if one batch alone exceeds the cap/budget
-            const int wb = waveStart;
+            if (waveEnd == waveStart) waveEnd = waveStart + 1; // always make progress, even if one batch alone exceeds the cap/budget
             numWaves++;
 
-            for (int b = wb; b < we; b++) {
+            for (int b = waveStart; b < waveEnd; b++) {
                 tempBuffers[b].alloc(bufferSizes[b].tempSizeInBytes);
                 outputBuffers[b].alloc(bufferSizes[b].outputSizeInBytes);
             }
 
             auto wBuildStart = std::chrono::high_resolution_clock::now();
-            for (int b = wb; b < we; b++) {
-                const int M = (int)grouper.leaves[b].objectIndices.size();
+            for (int b = waveStart; b < waveEnd; b++) {
+                const int M = (int)grouper.leaves[b].unitIndices.size();
                 const int base = batchOffset[b];
                 OPTIX_CHECK(optixAccelBuild(optixContext,
                                         streamPool[b % STREAM_POOL_SIZE],
@@ -658,14 +663,14 @@ namespace rtspatial3d {
             buildIssueSec += std::chrono::duration<double>(wBuildIssueEnd - wBuildStart).count();
             buildSyncSec  += std::chrono::duration<double>(wBuildSyncEnd - wBuildIssueEnd).count();
 
-            std::vector<uint64_t> compactedSizes(we - wb);
+            std::vector<uint64_t> compactedSizes(waveEnd - waveStart);
             CUDA_CHECK(Memcpy((void*)compactedSizes.data(),
-                               (void*)(compactedSizeBuffer.d_pointer() + wb * sizeof(uint64_t)),
-                               (we - wb) * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+                               (void*)(compactedSizeBuffer.d_pointer() + waveStart * sizeof(uint64_t)),
+                               (waveEnd - waveStart) * sizeof(uint64_t), cudaMemcpyDeviceToHost));
 
             auto wCompactStart = std::chrono::high_resolution_clock::now();
-            for (int b = wb; b < we; b++) {
-                gasBuffers[b].alloc(compactedSizes[b - wb]);
+            for (int b = waveStart; b < waveEnd; b++) {
+                gasBuffers[b].alloc(compactedSizes[b - waveStart]);
                 OPTIX_CHECK(optixAccelCompact(optixContext,
                                           streamPool[b % STREAM_POOL_SIZE],
                                           traversables[b],
@@ -679,7 +684,7 @@ namespace rtspatial3d {
             compactIssueSec += std::chrono::duration<double>(wCompactIssueEnd - wCompactStart).count();
             compactSyncSec  += std::chrono::duration<double>(wCompactSyncEnd - wCompactIssueEnd).count();
 
-            for (int b = wb; b < we; b++) {
+            for (int b = waveStart; b < waveEnd; b++) {
                 outputBuffers[b].free();
                 tempBuffers[b].free();
             }
@@ -687,7 +692,7 @@ namespace rtspatial3d {
             // ---- adapt the call cap: double while per-batch time improves,
             // back off to cap/4 and freeze on a SLOWDOWN_FACTOR slowdown ----
             const double gpuFacingTime = std::chrono::duration<double>(wCompactSyncEnd - wBuildStart).count();
-            const double perBatchGpuTime = gpuFacingTime / (we - wb);
+            const double perBatchGpuTime = gpuFacingTime / (waveEnd - waveStart);
             if (bestPerBatchGpuTime < 0 || perBatchGpuTime < bestPerBatchGpuTime * 0.95) {
                 bestPerBatchGpuTime = (bestPerBatchGpuTime < 0) ? perBatchGpuTime : std::min(bestPerBatchGpuTime, perBatchGpuTime);
                 if (stillGrowing) chunkBatchCap = std::min(chunkBatchCap * 2, numBatches);
@@ -702,7 +707,7 @@ namespace rtspatial3d {
                 stillGrowing = false;
             }
 
-            waveStart = we;
+            waveStart = waveEnd;
         }
         auto t5 = std::chrono::high_resolution_clock::now();
         uint64_t poolUsedHigh = 0;

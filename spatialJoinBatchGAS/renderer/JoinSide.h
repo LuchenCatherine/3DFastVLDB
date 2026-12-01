@@ -31,7 +31,10 @@ namespace rtspatial3d {
         int numLive = 0;      // live objects (ids are never reused)
         // ids ever assigned, live or removed (a removed id keeps its freed slot)
         int numObjectIds() const { return (int)vertexBuffers.size(); }
-        // optional names by object id, used only to label dumped pairs
+        // optional names by object id, used only to label dumped pairs; the
+        // index never reads them, so they can be set before the build. Must
+        // also cover ids still to be inserted (numObjectIds(), +1, ...), or
+        // a pair dump is skipped silently (joinResident, query.cpp).
         std::vector<std::string> names;
 
         // ---- per-object GAS build inputs, by object id ----
@@ -40,18 +43,14 @@ namespace rtspatial3d {
 
         // ---- merged ray buffers, object-contiguous; capacities (elements)
         // stay >= .size so inserts grow them by amortized 1.25x ----
-        CUDABuffer mergedVertexBuffer;
-        CUDABuffer mergedIndexBuffer;
-        CUDABuffer triangleToMeshIdBuffer;   // owning object id per triangle
+        CUDABuffer mergedVertexBuffer;       // all objects' vertices; edges index into it
         size_t mergedVertexCapacity = 0;
-        size_t mergedTriangleCapacity = 0;
         // unique edges (extractUniqueEdges()): one ray per entry
         CUDABuffer edgeIndexBuffer;
         CUDABuffer edgeToMeshIdBuffer;
         size_t edgeCapacity = 0;
-        // per-object [begin,end) in the triangle and edge buffers, used to
-        // excise removed objects
-        std::vector<std::pair<size_t, size_t>> objTriangleRange;
+        // per-object [begin,end) in the edge buffers, used to excise removed
+        // objects
         std::vector<std::pair<size_t, size_t>> objEdgeRange;
 
         // ---- index: units grouped into batches, one GAS per batch ----
@@ -112,7 +111,7 @@ namespace rtspatial3d {
         VertexIndex touchIndex;
         bool touchIndexValid = false;
 
-        // Partition of an object passed to appendObjectsToMergedBuffer(),
+        // Partition of an object passed to updateRayBuffersForInsert(),
         // consumed by the following insert (edges appended unit by unit so
         // culling stays valid), by object id.
         struct PendingInsert {

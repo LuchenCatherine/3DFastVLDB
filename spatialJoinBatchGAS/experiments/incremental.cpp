@@ -37,7 +37,6 @@ namespace rtspatial3d {
     std::cout << "#incremental: base set A has " << setA_models.size() << " objects" << std::endl;
     sjrenderer->render(setA_models, launchDim);
 
-    int nextMeshId = (int)setA_models.size();
     std::vector<TriangleMesh> addedModels;
     std::vector<std::string> addedNames;
     for (int i = 5; i < ac; i++) {
@@ -53,18 +52,14 @@ namespace rtspatial3d {
                    << " (" << newModel.index.size() << " triangles)" << std::endl;
         std::cout << "#incremental: FILE I/O + OFF PARSE took " << parseDuration.count() << " seconds" << std::endl;
 
-        auto tAppendStart = std::chrono::high_resolution_clock::now();
-        sjrenderer->appendObject(Set::A, newModel, nextMeshId);
-        auto tAppendEnd = std::chrono::high_resolution_clock::now();
-        std::chrono::duration<double> appendDuration = tAppendEnd - tAppendStart;
-        std::cout << "#incremental: MERGED-BUFFER APPEND took " << appendDuration.count() << " seconds" << std::endl;
-
-        sjrenderer->addObject(Set::A, newModel);
+        // the append is the first step of insertObject; it returns its time,
+        // and the index part is printed inside ("INCREMENTAL ADD")
+        const double appendSeconds = sjrenderer->insertObject(Set::A, newModel);
+        std::cout << "#incremental: MERGED-BUFFER APPEND took " << appendSeconds << " seconds" << std::endl;
         addedModels.push_back(newModel);
         addedNames.push_back(fs::path(addPath).stem().string());
-        nextMeshId++;
 
-        double totalAddedSeconds = parseDuration.count() + appendDuration.count();
+        double totalAddedSeconds = parseDuration.count() + appendSeconds;
         std::cout << "#incremental: TOTAL extra cost so far (parse + merge-append; GAS/IAS reported above) = "
                    << totalAddedSeconds << " seconds (excl. GAS/IAS line above)" << std::endl;
     }

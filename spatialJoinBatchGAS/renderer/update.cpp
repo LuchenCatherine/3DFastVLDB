@@ -18,7 +18,7 @@ namespace rtspatial3d {
     // Insert one object up to (not including) the shared-structure refresh:
     // partition, upload, register units, place them into batches (marking
     // touched batches in `dirty`), and update the touch and cull indexes.
-    // addObject() stages one object; addObjects() stages many.
+    // insertObject() stages one object; insertObjects() stages many.
     SpatialJoinRenderer::StagedInsert SpatialJoinRenderer::stageObject(JoinSide& s, const TriangleMesh& newModel, std::vector<char>& dirty)
     {
         // ---- partition exactly as buildSide() does (partition.h) ----
@@ -30,7 +30,7 @@ namespace rtspatial3d {
         double partitionSeconds = 0;
         auto pending = s.pendingInserts.find(newObjIndex);
         if (pending != s.pendingInserts.end()) {
-            // already partitioned, edges appended unit by unit (appendObjects)
+            // already partitioned, edges appended unit by unit (updateRayBuffersForInsert)
             newUnits = std::move(pending->second.units);
             pieceOrderedIndex = std::move(pending->second.pieceOrderedIndex);
             newUnitEdgeRange = std::move(pending->second.unitEdgeRange);
@@ -85,10 +85,10 @@ namespace rtspatial3d {
             SpatialGrouper local(ownedCap, s.grouper.leafTriangleCapacity);
             local.bulkLoad(boxes, tris);
             int maxLeaf = 0;
-            for (const auto& leaf : local.leaves) maxLeaf = std::max(maxLeaf, (int)leaf.objectIndices.size());
+            for (const auto& leaf : local.leaves) maxLeaf = std::max(maxLeaf, (int)leaf.unitIndices.size());
             growSbtCapacityIfNeeded(s, maxLeaf); // owned batches may exceed the bulk build's largest leaf
             for (auto& leaf : local.leaves) {
-                for (int& k : leaf.objectIndices) k = ids[k]; // local index -> global unit id
+                for (int& k : leaf.unitIndices) k = ids[k]; // local index -> global unit id
                 if (batchPerObjectFromEnv()) leaf.owner = newObjIndex; // see buildBatchedGAS
                 s.grouper.leaves.push_back(std::move(leaf));
                 s.gasBuffers.emplace_back();
@@ -134,10 +134,23 @@ namespace rtspatial3d {
         return cap;
     }
 
-    // Insert one object: stage it, rebuild the touched batches' GASes,
-    // regenerate the flat lookup tables, and rebuild the IAS. Expects
-    // appendObject() to have been called first.
-    void SpatialJoinRenderer::addObject(Set set, const TriangleMesh& newModel)
+    // Insert one object in two steps: the ray buffers, then the index.
+    // Returns the seconds of the ray-buffer step.
+    double SpatialJoinRenderer::insertObject(Set set, const TriangleMesh& newModel)
+    {
+        auto tRayStart = std::chrono::high_resolution_clock::now();
+        updateRayBuffersForInsert(set, {&newModel});
+        const double rayBufferSeconds = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tRayStart).count();
+
+        updateIndexForInsert(set, newModel);
+        return rayBufferSeconds;
+    }
+
+    // Second step of insertObject(): stage the object (its partition comes
+    // from updateRayBuffersForInsert), rebuild the touched batches' GASes,
+    // regenerate the flat lookup tables, and rebuild the IAS. Its
+    // "INCREMENTAL ADD" line times this step only.
+    void SpatialJoinRenderer::updateIndexForInsert(Set set, const TriangleMesh& newModel)
     {
         JoinSide& s = side(set);
         CUDA_SYNC_CHECK();
@@ -192,8 +205,8 @@ namespace rtspatial3d {
 
     // Batched insert: append and stage every object as single inserts would,
     // then rebuild each touched batch, the lookup tables and the IAS once.
-    // Mesh ids are assigned consecutively from firstMeshId.
-    void SpatialJoinRenderer::addObjects(Set set, const std::vector<TriangleMesh>& models, int firstMeshId)
+    // Mesh ids are assigned consecutively from numObjectIds().
+    void SpatialJoinRenderer::insertObjects(Set set, const std::vector<TriangleMesh>& models)
     {
         if (models.empty()) return;
         JoinSide& s = side(set);
@@ -204,7 +217,7 @@ namespace rtspatial3d {
         long long units = 0;
         std::vector<const TriangleMesh*> ptrs;
         for (const TriangleMesh& m : models) ptrs.push_back(&m);
-        appendObjects(set, ptrs, firstMeshId);
+        updateRayBuffersForInsert(set, ptrs);
         auto tAppendEnd = std::chrono::high_resolution_clock::now();
         for (size_t i = 0; i < models.size(); i++)
             units += (long long)stageObject(s, models[i], dirty).numUnits;
@@ -274,9 +287,9 @@ namespace rtspatial3d {
         for (int l = (int)s.grouper.leaves.size() - 1; l >= 0; l--) {
             const SpatialGrouper::Leaf& leaf = s.grouper.leaves[l];
             if (leaf.owner < 0) continue;
-            if (!std::all_of(leaf.objectIndices.begin(), leaf.objectIndices.end(),
+            if (!std::all_of(leaf.unitIndices.begin(), leaf.unitIndices.end(),
                              [&](int u) { return pending.count(u) > 0; })) continue;
-            for (int u : leaf.objectIndices) pending.erase(u);
+            for (int u : leaf.unitIndices) pending.erase(u);
             const SpatialGrouper::RemoveResult rr = s.grouper.dropOwnedLeaf(l);
             for (int idx : rr.removed) s.gasBuffers[idx].free();
             if (rr.movedTo >= 0 && rr.movedFrom != rr.movedTo) {
@@ -300,7 +313,7 @@ namespace rtspatial3d {
         for (int u : rest) leafOf.emplace(u, -1);
         auto refresh = [&](int leafIdx) {
             if (leafIdx < 0 || leafIdx >= (int)s.grouper.leaves.size()) return;
-            for (int u : s.grouper.leaves[leafIdx].objectIndices) {
+            for (int u : s.grouper.leaves[leafIdx].unitIndices) {
                 auto it = leafOf.find(u);
                 if (it != leafOf.end()) it->second = leafIdx;
             }
@@ -322,9 +335,9 @@ namespace rtspatial3d {
     void SpatialJoinRenderer::removeObject(Set set, int id)
     {
         JoinSide& s = side(set);
-        cullRemoveObject(s, id);
         CUDA_SYNC_CHECK();
         auto tStart = std::chrono::high_resolution_clock::now();
+        cullRemoveObject(s, id);
 
         // remove all units first, then rebuild each touched batch once
         auto tRemoveStart = std::chrono::high_resolution_clock::now();
@@ -339,6 +352,9 @@ namespace rtspatial3d {
 
         auto tBufStart = std::chrono::high_resolution_clock::now();
         removeObjectFromMergedBuffer(s, id);
+        // the shift runs on the GPU asynchronously: wait for it, so its time
+        // is reported here and not in the next synchronizing step (IAS)
+        CUDA_SYNC_CHECK();
         auto tBufEnd = std::chrono::high_resolution_clock::now();
 
         // Tombstone the object's per-object buffers: ids are never renumbered,
@@ -395,10 +411,9 @@ namespace rtspatial3d {
         if (ids.empty()) return;
         if (ids.size() == 1) { removeObject(set, ids[0]); return; }
         JoinSide& s = side(set);
-        for (int id : ids) cullRemoveObject(s, id);
-
         CUDA_SYNC_CHECK();
         auto tStart = std::chrono::high_resolution_clock::now();
+        for (int id : ids) cullRemoveObject(s, id);
 
         // remove all units of all objects, then rebuild each touched batch once
         auto tRemoveStart = std::chrono::high_resolution_clock::now();
@@ -414,6 +429,9 @@ namespace rtspatial3d {
         // one compaction pass over the merged buffers for all objects
         auto tBufStart = std::chrono::high_resolution_clock::now();
         removeObjectsFromMergedBuffer(s, ids);
+        // the shift runs on the GPU asynchronously: wait for it, so its time
+        // is reported here and not in the next synchronizing step (IAS)
+        CUDA_SYNC_CHECK();
         auto tBufEnd = std::chrono::high_resolution_clock::now();
 
         for (int id : ids) {

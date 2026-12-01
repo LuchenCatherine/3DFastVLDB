@@ -8,6 +8,7 @@
 #include "partition/partition.h"
 #include "edge_dedup/edge_dedup.h"
 #include <cstdlib>
+#include <stdexcept>
 
 #include <algorithm>
 #include <unordered_set>
@@ -19,33 +20,31 @@ namespace rtspatial3d {
     // unordered vertex-index pair. Unwelded duplicate-position vertices
     // under-deduplicate, which costs time but not correctness.
 
-    // Append one object to a set's merged vertex/index/edge buffers (used by
-    // the query kernels); the k=1 case of appendObjects().
-    void SpatialJoinRenderer::appendObject(Set set, const TriangleMesh& newModel, int newMeshId)
-    {
-        appendObjects(set, {&newModel}, newMeshId);
-    }
-
-    // Append objects firstMeshId, firstMeshId+1, ... to a set's merged
-    // buffers. Each object is partitioned and its edges extracted on the host
-    // (in parallel across objects), the buffers grow at most once, and all
-    // objects go up in one copy per buffer. The partitions are kept in
-    // pendingInserts for the following stageObject() calls.
-    void SpatialJoinRenderer::appendObjects(Set set, const std::vector<const TriangleMesh*>& models, int firstMeshId)
+    // Insert step 1 (ray side) of insertObject()/insertObjects(): append
+    // objects to a set's merged vertex/index/edge buffers (used by the query
+    // kernels). They get the next free ids, firstMeshId = numObjectIds(),
+    // firstMeshId+1, ..., which are the ids the following stageObject() calls
+    // compute, so the two always agree. Each object is partitioned and its
+    // edges extracted on the host (in parallel across objects), the buffers
+    // grow at most once, and all objects go up in one copy per buffer. The
+    // partitions are kept in pendingInserts for the following stageObject()
+    // calls.
+    void SpatialJoinRenderer::updateRayBuffersForInsert(Set set, const std::vector<const TriangleMesh*>& models)
     {
         JoinSide& s = side(set);
         const size_t n = models.size();
         if (n == 0) return;
+        // ids are taken from numObjectIds(), which grows only in stageObject():
+        // a second append before the first one is staged would reuse its ids
+        if (!s.pendingInserts.empty())
+            throw std::runtime_error("updateRayBuffersForInsert: the previous insert was not staged yet");
+        const int firstMeshId = s.numObjectIds();
         const size_t oldNumVertices = s.mergedVertexBuffer.size;
-        const size_t oldNumTriangles = s.mergedIndexBuffer.size;
         const size_t oldNumEdges = s.edgeIndexBuffer.size;
 
-        // per-object offsets into the appended vertex and triangle ranges
-        std::vector<size_t> vOff(n + 1, 0), tOff(n + 1, 0);
-        for (size_t i = 0; i < n; i++) {
-            vOff[i + 1] = vOff[i] + models[i]->vertex.size();
-            tOff[i + 1] = tOff[i] + models[i]->index.size();
-        }
+        // per-object offsets into the appended vertex range
+        std::vector<size_t> vOff(n + 1, 0);
+        for (size_t i = 0; i < n; i++) vOff[i + 1] = vOff[i] + models[i]->vertex.size();
 
         // ---- host: partition and extract unique edges per object. Edges never
         // cross objects, and each unit's edges stay contiguous so culling stays
@@ -78,7 +77,6 @@ namespace rtspatial3d {
         std::vector<size_t> eOff(n + 1, 0);
         for (size_t i = 0; i < n; i++) eOff[i + 1] = eOff[i] + edges[i].size();
         const size_t newTotalVertices = oldNumVertices + vOff[n];
-        const size_t newTotalTriangles = oldNumTriangles + tOff[n];
         const size_t newTotalEdges = oldNumEdges + eOff[n];
 
         // ---- grow the buffers once. Amortized geometric growth, so a typical
@@ -100,34 +98,23 @@ namespace rtspatial3d {
             s.mergedVertexCapacity = grownCapacity(newTotalVertices, s.mergedVertexCapacity);
             grow(s.mergedVertexBuffer, oldNumVertices, s.mergedVertexCapacity, sizeof(vec3f));
         }
-        if (newTotalTriangles > s.mergedTriangleCapacity) {
-            s.mergedTriangleCapacity = grownCapacity(newTotalTriangles, s.mergedTriangleCapacity);
-            grow(s.mergedIndexBuffer, oldNumTriangles, s.mergedTriangleCapacity, sizeof(vec3i));
-            grow(s.triangleToMeshIdBuffer, oldNumTriangles, s.mergedTriangleCapacity, sizeof(int));
-        }
         if (newTotalEdges > s.edgeCapacity) {
             s.edgeCapacity = grownCapacity(newTotalEdges, s.edgeCapacity);
             grow(s.edgeIndexBuffer, oldNumEdges, s.edgeCapacity, sizeof(vec2i));
             grow(s.edgeToMeshIdBuffer, oldNumEdges, s.edgeCapacity, sizeof(int));
         }
 
-        // ---- host: gather all objects' tails, indices re-based into the
-        // appended vertex range, then one upload per buffer ----
+        // ---- host: gather all objects' tails (edges already re-based into
+        // the appended vertex range by uniqueEdges), then one upload per
+        // buffer ----
         std::vector<vec3f> verts(vOff[n]);
-        std::vector<vec3i> tris(tOff[n]);
-        std::vector<int> triMesh(tOff[n]);
         std::vector<vec2i> allEdges(eOff[n]);
         std::vector<int> edgeMesh(eOff[n]);
         #pragma omp parallel for schedule(dynamic, 16) if (n > 1)
         for (long i = 0; i < (long)n; i++) {
             const TriangleMesh& m = *models[i];
-            const int base = (int)(oldNumVertices + vOff[i]);
             const int meshId = firstMeshId + (int)i;
             std::copy(m.vertex.begin(), m.vertex.end(), verts.begin() + vOff[i]);
-            for (size_t t = 0; t < m.index.size(); t++) {
-                tris[tOff[i] + t] = vec3i(m.index[t].x + base, m.index[t].y + base, m.index[t].z + base);
-                triMesh[tOff[i] + t] = meshId;
-            }
             std::copy(edges[i].begin(), edges[i].end(), allEdges.begin() + eOff[i]);
             std::fill(edgeMesh.begin() + eOff[i], edgeMesh.begin() + eOff[i + 1], meshId);
         }
@@ -135,18 +122,13 @@ namespace rtspatial3d {
             if (bytes) CUDA_CHECK(Memcpy((void*)(buf.d_pointer() + at), src, bytes, cudaMemcpyHostToDevice));
         };
         upload(s.mergedVertexBuffer, oldNumVertices * sizeof(vec3f), verts.data(), verts.size() * sizeof(vec3f));
-        upload(s.mergedIndexBuffer, oldNumTriangles * sizeof(vec3i), tris.data(), tris.size() * sizeof(vec3i));
-        upload(s.triangleToMeshIdBuffer, oldNumTriangles * sizeof(int), triMesh.data(), triMesh.size() * sizeof(int));
         upload(s.edgeIndexBuffer, oldNumEdges * sizeof(vec2i), allEdges.data(), allEdges.size() * sizeof(vec2i));
         upload(s.edgeToMeshIdBuffer, oldNumEdges * sizeof(int), edgeMesh.data(), edgeMesh.size() * sizeof(int));
         s.mergedVertexBuffer.size = newTotalVertices;
-        s.mergedIndexBuffer.size = newTotalTriangles;
-        s.triangleToMeshIdBuffer.size = newTotalTriangles;
         s.edgeIndexBuffer.size = newTotalEdges;
         s.edgeToMeshIdBuffer.size = newTotalEdges;
 
         for (size_t i = 0; i < n; i++) {
-            s.objTriangleRange.emplace_back(oldNumTriangles + tOff[i], oldNumTriangles + tOff[i + 1]);
             s.objEdgeRange.emplace_back(oldNumEdges + eOff[i], oldNumEdges + eOff[i + 1]);
             size_t e = oldNumEdges + eOff[i];
             for (size_t c : segEdges[i]) { pend[i].unitEdgeRange.push_back({e, e + c}); e += c; }
@@ -243,49 +225,56 @@ namespace rtspatial3d {
         return newSize;
     }
 
-    // Compact several objects out of the merged triangle and edge buffers
-    // and shift the surviving objects' and units' recorded ranges.
+    // After the sorted, disjoint intervals `removedRanges` are compacted out
+    // of a buffer, move each surviving range in ranges[0, n) left by the
+    // removed length before it; entries with dropNow(i) become {0, 0}.
+    // Live ranges are in increasing position order (ids are appended in
+    // order and compaction keeps it), so one pointer over removedRanges
+    // walks forward with i: O(n + k) instead of O(n * k). {0, 0} entries
+    // (removed earlier) are skipped; an out-of-order live range throws.
+    template <class DropNow>
+    static void shiftRangesAfterRemoval(std::vector<std::pair<size_t, size_t>>& ranges, size_t n,
+                                        const std::vector<std::pair<size_t, size_t>>& removedRanges, DropNow dropNow)
+    {
+        size_t j = 0, shift = 0, prevEnd = 0;
+        for (size_t i = 0; i < n; i++) {
+            std::pair<size_t, size_t>& r = ranges[i];
+            if (dropNow(i)) { r = {0, 0}; continue; }
+            if (r.first == 0 && r.second == 0) continue;
+            if (r.first < prevEnd)
+                throw std::runtime_error("shiftRangesAfterRemoval: ranges are not in position order");
+            prevEnd = r.second;
+            // every removed interval that ends at or before this range lies before it
+            while (j < removedRanges.size() && removedRanges[j].second <= r.first) {
+                shift += removedRanges[j].second - removedRanges[j].first;
+                j++;
+            }
+            r.first -= shift;
+            r.second -= shift;
+        }
+    }
+
+    // Compact several objects out of the edge buffers and shift the
+    // surviving objects' and units' recorded ranges.
     void SpatialJoinRenderer::removeObjectsFromMergedBuffer(JoinSide& s, const std::vector<int>& objIndices)
     {
-        std::vector<std::pair<size_t,size_t>> triRanges, edgeRanges;
-        triRanges.reserve(objIndices.size());
+        std::vector<std::pair<size_t,size_t>> edgeRanges;
         edgeRanges.reserve(objIndices.size());
-        for (int objIdx : objIndices) {
-            triRanges.push_back(s.objTriangleRange[objIdx]);
-            edgeRanges.push_back(s.objEdgeRange[objIdx]);
-        }
-        std::sort(triRanges.begin(), triRanges.end());
+        for (int objIdx : objIndices) edgeRanges.push_back(s.objEdgeRange[objIdx]);
         std::sort(edgeRanges.begin(), edgeRanges.end());
 
         // Compaction keeps the allocations, so the capacities stay: the freed
         // tail is reused by later appends without regrowing.
-        compactBufferMulti<vec3i, int>(s.mergedIndexBuffer, s.triangleToMeshIdBuffer, s.mergedIndexBuffer.size, triRanges);
         compactBufferMulti<vec2i, int>(s.edgeIndexBuffer, s.edgeToMeshIdBuffer, s.edgeIndexBuffer.size, edgeRanges);
 
         // shift each surviving range by the removed sizes to its left
-        std::unordered_set<int> removedSet(objIndices.begin(), objIndices.end());
-        for (size_t i = 0; i < s.objTriangleRange.size(); i++) {
-            if (removedSet.count((int)i)) { s.objTriangleRange[i] = {0, 0}; continue; }
-            long long shift = 0;
-            for (const auto& r : triRanges) if (r.second <= s.objTriangleRange[i].first) shift += (long long)(r.second - r.first);
-            s.objTriangleRange[i].first  -= shift;
-            s.objTriangleRange[i].second -= shift;
-        }
-        for (size_t i = 0; i < s.objEdgeRange.size(); i++) {
-            if (removedSet.count((int)i)) { s.objEdgeRange[i] = {0, 0}; continue; }
-            long long shift = 0;
-            for (const auto& r : edgeRanges) if (r.second <= s.objEdgeRange[i].first) shift += (long long)(r.second - r.first);
-            s.objEdgeRange[i].first  -= shift;
-            s.objEdgeRange[i].second -= shift;
-        }
+        std::vector<char> removed(s.objEdgeRange.size(), 0);
+        for (int objIdx : objIndices) removed[objIdx] = 1;
+        shiftRangesAfterRemoval(s.objEdgeRange, s.objEdgeRange.size(), edgeRanges,
+                                [&](size_t i) { return removed[i] != 0; });
         // the same shift for every unit's edge range (culling, cull.h)
-        for (size_t u = 0; u < s.unitEdgeRange.size() && u < s.units.size(); u++) {
-            if (removedSet.count(s.units[u].objectId)) { s.unitEdgeRange[u] = {0, 0}; continue; }
-            long long shift = 0;
-            for (const auto& r : edgeRanges) if (r.second <= s.unitEdgeRange[u].first) shift += (long long)(r.second - r.first);
-            s.unitEdgeRange[u].first  -= shift;
-            s.unitEdgeRange[u].second -= shift;
-        }
+        shiftRangesAfterRemoval(s.unitEdgeRange, std::min(s.unitEdgeRange.size(), s.units.size()), edgeRanges,
+                                [&](size_t u) { return removed[s.units[u].objectId] != 0; });
     }
 
     // Single-object version of removeObjectsFromMergedBuffer(): shifts only
@@ -293,10 +282,6 @@ namespace rtspatial3d {
     // stay valid).
     void SpatialJoinRenderer::removeObjectFromMergedBuffer(JoinSide& s, int objIdx)
     {
-        const auto triRange = s.objTriangleRange[objIdx];
-        shiftBufferTailLeft<vec3i, int>(s.mergedIndexBuffer, s.triangleToMeshIdBuffer,
-                                         s.mergedIndexBuffer.size, triRange.first, triRange.second);
-
         // capacities stay (the allocations are kept; see removeObjectsFromMergedBuffer)
         const auto edgeRange = s.objEdgeRange[objIdx];
         shiftBufferTailLeft<vec2i, int>(s.edgeIndexBuffer, s.edgeToMeshIdBuffer,
@@ -304,15 +289,7 @@ namespace rtspatial3d {
 
         // Shift ranges after the removed one; zero the removed object's own
         // (ids are never reused).
-        const long long triShift = (long long)(triRange.second - triRange.first);
         const long long edgeShift = (long long)(edgeRange.second - edgeRange.first);
-        for (size_t i = 0; i < s.objTriangleRange.size(); i++) {
-            if ((int)i == objIdx) { s.objTriangleRange[i] = {0, 0}; continue; }
-            if (s.objTriangleRange[i].first >= triRange.second) {
-                s.objTriangleRange[i].first  -= triShift;
-                s.objTriangleRange[i].second -= triShift;
-            }
-        }
         for (size_t i = 0; i < s.objEdgeRange.size(); i++) {
             if ((int)i == objIdx) { s.objEdgeRange[i] = {0, 0}; continue; }
             if (s.objEdgeRange[i].first >= edgeRange.second) {
@@ -345,68 +322,37 @@ namespace rtspatial3d {
         }
     }
 
-    // Concatenate all objects into one vertex/index buffer (indices rebased to
-    // the global vertex numbering) plus a triangle -> object id map. Objects
-    // are laid out contiguously in input order.
-    void SpatialJoinRenderer::mergeMesh(const std::vector<TriangleMesh>& models, CUDABuffer& mergedVertexBuffer, CUDABuffer& mergedIndexBuffer, CUDABuffer& triangleToMeshIdBuffer)
+    // Concatenate all objects' vertices into one buffer: the global vertex
+    // numbering the edges index into. Objects are laid out contiguously in
+    // input order. (The log line keeps its old wording and triangle count,
+    // which parse scripts read.)
+    void SpatialJoinRenderer::mergeVertices(const std::vector<TriangleMesh>& models, CUDABuffer& mergedVertexBuffer)
     {
         mergedVertexBuffer.free();
-        mergedIndexBuffer.free();
-
-        std::vector<vec3f> mergedVertices;
-        std::vector<vec3i> mergedIndices;
-        std::vector<int> triangleToMeshId;
 
         size_t totalVertices = 0;
         size_t totalTriangles = 0;
-
         for (const auto& mesh : models)
         {
             totalVertices  += mesh.vertex.size();
             totalTriangles += mesh.index.size();
         }
 
+        std::vector<vec3f> mergedVertices;
         mergedVertices.reserve(totalVertices);
-        mergedIndices.reserve(totalTriangles);
-        triangleToMeshId.reserve(totalTriangles);
-
-        size_t vertexOffset = 0;
-
-        for (size_t meshID = 0; meshID < models.size(); meshID++)
-        {
-            const auto& mesh = models[meshID];
-
-            mergedVertices.insert(
-                mergedVertices.end(),
-                mesh.vertex.begin(),
-                mesh.vertex.end()
-            );
-
-            for (const auto& tri : mesh.index)
-            {
-                mergedIndices.push_back(vec3i(
-                    tri.x + vertexOffset,
-                    tri.y + vertexOffset,
-                    tri.z + vertexOffset
-                ));
-                triangleToMeshId.push_back((int)meshID);
-            }
-
-            vertexOffset += mesh.vertex.size();
-        }
+        for (const auto& mesh : models)
+            mergedVertices.insert(mergedVertices.end(), mesh.vertex.begin(), mesh.vertex.end());
 
         mergedVertexBuffer.alloc_and_upload(mergedVertices);
-        mergedIndexBuffer.alloc_and_upload(mergedIndices);
-        triangleToMeshIdBuffer.alloc_and_upload(triangleToMeshId);
 
         std::cout << "Merged mesh: "
                 << mergedVertices.size() << " vertices, "
-                << mergedIndices.size() << " triangles"
+                << totalTriangles << " triangles"
                 << std::endl;
     }
 
     // Deduplicated edges of all objects (the rays traced at query time), in
-    // the same global vertex numbering as mergeMesh(), concatenated in object
+    // the same global vertex numbering as mergeVertices(), concatenated in object
     // order so each object's (and each unit's) edges are one contiguous range.
     // Optionally records each unit's edge range for culling.
     void SpatialJoinRenderer::extractUniqueEdges(const std::vector<TriangleMesh>& models,
@@ -430,7 +376,7 @@ namespace rtspatial3d {
         // per unit, [begin,end) within its own object's edge list
         std::vector<std::pair<size_t, size_t>> localRange(units ? units->size() : 0);
 
-        // must match mergeMesh()'s vertex offsets exactly
+        // must match mergeVertices()'s vertex offsets exactly
         std::vector<size_t> vertexOffset(numModels + 1, 0);
         for (int m = 0; m < numModels; m++)
             vertexOffset[m + 1] = vertexOffset[m] + models[m].vertex.size();

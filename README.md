@@ -1,4 +1,4 @@
-# 3D-RTSJ
+# 3DFast
 
 GPU spatial join for 3D triangle meshes on NVIDIA RT cores (OptiX). Both inputs are kept as dynamic indexes, so objects can be inserted and deleted on either side without rebuilding the whole index.
 

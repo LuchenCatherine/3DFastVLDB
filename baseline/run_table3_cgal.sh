@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Table 3: single-threaded CGAL CPU baseline (build/cpu_join) on the three
-# real dataset families. One warm-up run + 3 measured runs per dataset;
+# CPU baseline: CGAL (build/cpu_join) on the three real datasets of the paper
+# (Tissue, HuBMAP, MICrONS); single-threaded unless CPU_JOIN_PARALLEL=1 is set. One warm-up run + 3 measured runs per dataset;
 # reports the mean of the measured runs.
 #
 #   usage: baseline/run_table3_cgal.sh [out_dir]
@@ -11,14 +11,11 @@ BIN=$ROOT/build/cpu_join
 OUT=${1:-$ROOT/table3_cgal}
 RUNS=3
 
-# Nuclei (n_u=200) / Vessel: full-precision OFF export from pierce_preprocess
-# --output-off-dir (the same files our engine's 27,306-pair result uses).
-NV=${NV_DIR:-/tmp/claude-1010/-home-luchen-research-RTSpatialJoin/7faea42c-9c8d-4d2b-945b-dbbeb8a14a0c/scratchpad}
 
 DATASETS=(
-  "nuclei_vessel|$NV/nuclei_145800_off_precise|$NV/vessel_off_precise"
-  "vasculature_liver|$ROOT/models/vasculature_female|$ROOT/models/liver_female"
-  "microns_n1_n2|$ROOT/models/microns_small/Neurons_1|$ROOT/models/microns_small/Neurons_2"
+  "tissue|$ROOT/models/nuclei_72900|$ROOT/models/vessel"
+  "hubmap|$ROOT/models/vasculature_female|$ROOT/models/liver_female"
+  "microns|$ROOT/models/microns_small/Neurons_1|$ROOT/models/microns_small/Neurons_2"
 )
 
 mkdir -p "$OUT"

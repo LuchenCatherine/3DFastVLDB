@@ -14,7 +14,7 @@
 // limitations under the License.                                           //
 // ======================================================================== //
 
-// Modified for 3D-RTSJ, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
+// Modified for 3DFast, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
 
 #pragma once
 #include <map>
@@ -95,21 +95,17 @@ namespace rtspatial3d {
             void queryResident(const std::string& dumpPairsCsvPath = "") { joinResident(false, dumpPairsCsvPath, BuildTimes()); }
 
             // ---- incremental updates, either set ----
-            /*! appends an object's vertices, triangles and unique edges to the
-                set's merged ray buffers (amortized 1.25x growth), partitioning
-                it first; the partition is kept for the following addObject()
-                with the same object */
-            void appendObject(Set s, const TriangleMesh& model, int newMeshId);
-            /*! the same for objects firstMeshId, firstMeshId+1, ...: buffers
-                grow at most once and each buffer gets one upload */
-            void appendObjects(Set s, const std::vector<const TriangleMesh*>& models, int firstMeshId);
-            /*! inserts one object, rebuilding only the batch GASes it touches
-                plus the IAS; call appendObject() first with the same object */
-            void addObject(Set s, const TriangleMesh& model);
-            /*! inserts objects firstMeshId.. with one rebuild of each touched
-                batch, one table upload and one IAS rebuild; appends their
-                edges itself */
-            void addObjects(Set s, const std::vector<TriangleMesh>& models, int firstMeshId);
+            /*! inserts one object with the next free id, numObjectIds():
+                updateRayBuffersForInsert (partition, unique edges, ray
+                buffers), then updateIndexForInsert (batches, only the touched
+                batch GASes, lookup tables, IAS). Returns the seconds of the
+                ray-buffer step, for experiments that report it apart from the
+                index step */
+            double insertObject(Set s, const TriangleMesh& model);
+            /*! inserts several objects (ids numObjectIds(), +1, ...) with one
+                append, one rebuild of each touched batch, one table upload and
+                one IAS rebuild */
+            void insertObjects(Set s, const std::vector<TriangleMesh>& models);
             /*! removes object `id`: its units leave their batches (only
                 touched batch GASes are rebuilt), its triangles and edges are
                 excised from the ray buffers, and the IAS is rebuilt. Ids are
@@ -171,12 +167,12 @@ namespace rtspatial3d {
             void uploadMeshData(JoinSide& s, const std::vector<TriangleMesh>& models,
                                 const std::vector<std::vector<vec3i>>* pieceOrderedIndex);
 
-            /*! concatenates all meshes into one vertex/index buffer plus a
-                per-triangle object id (the ray-origin buffers) */
-            void mergeMesh(const std::vector<TriangleMesh>& models, CUDABuffer& mergedVertexBuffer, CUDABuffer& mergedIndexBuffer, CUDABuffer& triangleToMeshIdBuffer);
+            /*! concatenates all meshes' vertices into one buffer, the global
+                vertex numbering the edges (the rays) index into */
+            void mergeVertices(const std::vector<TriangleMesh>& models, CUDABuffer& mergedVertexBuffer);
 
             /*! extracts each object's unique edges (global vertex-index pairs,
-                offset as in mergeMesh()) and their owning object id. Parallel
+                offset as in mergeVertices()) and their owning object id. Parallel
                 over whole objects with no locking, since no edge spans two
                 objects. With units given, partitioned objects are visited in
                 pieceOrderedIndex order so every unit's edges are contiguous;
@@ -230,6 +226,15 @@ namespace rtspatial3d {
             CUDABuffer   launchParamsBuffer;
 
             // ---- incremental update helpers ----
+            /*! insert step 1 (ray side): partitions the objects and appends
+                their vertices, triangles and unique edges to the set's merged
+                ray buffers (amortized 1.25x growth). They get ids
+                numObjectIds(), +1, ...; each partition is kept in
+                pendingInserts for that object's stageObject() */
+            void updateRayBuffersForInsert(Set s, const std::vector<const TriangleMesh*>& models);
+            /*! insert step 2 (index side) for one object: stageObject, then
+                rebuild the touched batch GASes, the lookup tables and the IAS */
+            void updateIndexForInsert(Set s, const TriangleMesh& model);
             /*! one object's insert up to the shared-structure refresh:
                 register its units and place them into batches, marking
                 touched batches in `dirty` (no GAS rebuild) */
@@ -289,6 +294,28 @@ namespace rtspatial3d {
             void uploadGpuCull(GpuCullSide& side, const BoxBVH& bvh, const std::vector<AABB>& unitBoxes,
                                const std::vector<std::pair<size_t, size_t>>& edgeRange);
             CUDABuffer cullPrefixBuf1, cullBeginBuf1, cullPrefixBuf2, cullBeginBuf2;
+
+            // One query's culling decision and result, filled step by step
+            // in joinResident (query.cpp).
+            struct CullPlan {
+                bool doCull = false;          // cull in this query
+                bool force = false;           // RTSJ_CULL_FORCE=1
+                bool onGpu = false;           // GPU path (default) or CPU path (RTSJ_CULL_GPU=0)
+                long long totalEdges = 0;     // edges of both sides before culling
+                const char* offReason = "";   // why culling is off, for the log
+                long long keptUnits1 = 0, keptUnits2 = 0, liveUnits1 = 0, liveUnits2 = 0;
+                // per kept unit: ray-index prefix (prefix[0] = 0, back() = kept
+                // edges) and first edge id; the GPU path keeps only back()
+                std::vector<int> prefix1 = std::vector<int>(1, 0), begin1;
+                std::vector<int> prefix2 = std::vector<int>(1, 0), begin2;
+            };
+            CullPlan decideCull(const JoinSide& A, const JoinSide& B);
+            void syncCullIndexes(JoinSide& A, JoinSide& B, const CullPlan& plan);
+            void runCullGpu(JoinSide& A, JoinSide& B, bool isSelfJoin, CullPlan& plan);
+            void verifyGpuCull(JoinSide& A, JoinSide& B);
+            void runCullCpu(const JoinSide& A, const JoinSide& B, bool isSelfJoin, CullPlan& plan);
+            void applyCullToLaunch(JoinSide& A, JoinSide& B, CullPlan& plan);
+            void logCull(const JoinSide& A, const JoinSide& B, const CullPlan& plan, double seconds);
 
             // ---- exact shared-vertex contacts (touch.h, RTSJ_TOUCH) ----
             // (A, B) object pairs sharing a vertex, merged into every query's

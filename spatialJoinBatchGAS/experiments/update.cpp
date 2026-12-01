@@ -57,8 +57,7 @@ namespace rtspatial3d {
       warmup.addTriangleMesh(warmupPath);
       std::cout << "#update: ---- warm-up insert " << warmupPath << " as object " << nextId << " ----" << std::endl;
       auto tW = std::chrono::high_resolution_clock::now();
-      sjrenderer->appendObject(upd, warmup, nextId);
-      sjrenderer->addObject(upd, warmup);
+      sjrenderer->insertObject(upd, warmup);
       std::cout << "#update: WARMUP INSERT total " << std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tW).count() << " s" << std::endl;
       nextId++;
       sjrenderer->queryResident("update_base_pairs.csv");
@@ -70,13 +69,12 @@ namespace rtspatial3d {
     std::cout << "#update: ---- insert " << addPath << " (" << newModel.index.size() << " triangles) as set-"
                << (upd == Set::A ? "A" : "B") << " object " << newId << " ----" << std::endl;
     auto tIns = std::chrono::high_resolution_clock::now();
-    sjrenderer->appendObject(upd, newModel, newId);
-    auto tAppend = std::chrono::high_resolution_clock::now();
-    sjrenderer->addObject(upd, newModel);
+    const double appendSeconds = sjrenderer->insertObject(upd, newModel);
     auto tInsEnd = std::chrono::high_resolution_clock::now();
-    std::cout << "#update: INSERT total " << std::chrono::duration<double>(tInsEnd - tIns).count()
-               << " s (ray-buffer append " << std::chrono::duration<double>(tAppend - tIns).count()
-               << " s + index update " << std::chrono::duration<double>(tInsEnd - tAppend).count() << " s)" << std::endl;
+    const double insertSeconds = std::chrono::duration<double>(tInsEnd - tIns).count();
+    std::cout << "#update: INSERT total " << insertSeconds
+               << " s (ray-buffer append " << appendSeconds
+               << " s + index update " << insertSeconds - appendSeconds << " s)" << std::endl;
     for (int r = 0; r < 3; r++) sjrenderer->queryResident("update_after_insert_pairs.csv");
 
     std::cout << "#update: ---- remove object " << newId << " ----" << std::endl;

@@ -14,7 +14,7 @@
 // limitations under the License.                                           //
 // ======================================================================== //
 
-// Modified for 3D-RTSJ, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
+// Modified for 3DFast, starting from Ingo Wald's OptiX 7 course (Apache-2.0).
 
 #include <optix_device.h>
 #include "device/LaunchParams2.h"
