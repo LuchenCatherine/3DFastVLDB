@@ -2,11 +2,11 @@
 # Machine constants of the capacity model (Sec. calibration), once per GPU.
 # Run it first on a new machine: every other script loads the constants file
 # it writes ($MACHINE_CONSTANTS, default machine/<gpu>.sh).
-#   u1  60,000 spheres of 128 triangles (tools/calib_spheres.py, seed 11),
+#   u1  60,000 spheres of 128 triangles (calibration/calib_spheres.py, seed 11),
 #       shared capacity K = 1 .. 60,000, insert one sphere after an untimed
 #       warm-up insertion -> c', d' (update), b1 (build)
 #   u3  200+200 spheres of 49,920 triangles, 72 pieces each
-#       (tools/calib_bigspheres.py, seed 23), owned capacity K = 1 .. 64,
+#       (calibration/calib_bigspheres.py, seed 23), owned capacity K = 1 .. 64,
 #       same protocol -> e (reported in the paper, not used by the code)
 # Fixed capacities throughout, so the constants being calibrated are not used.
 # About 15 minutes with CALIB_REPS=5.
@@ -19,8 +19,8 @@ source "$(dirname "$0")/config.sh"; source "$SCRIPTS/lib.sh"
 X=$RESULTS/calibration; L=$X/logs; C=$DATA/calib
 REPS=${CALIB_REPS:-5}
 require "$BIN"
-[ -d "$C/u1" ] || python3 "$SCRIPTS/tools/calib_spheres.py" "$C/u1" 60000 0.3 100 11
-[ -d "$C/u3" ] || python3 "$SCRIPTS/tools/calib_bigspheres.py" "$C/u3" 200 128 196 1.5 30 23
+[ -d "$C/u1" ] || python3 "$ROOT/calibration/calib_spheres.py" "$C/u1" 60000 0.3 100 11
+[ -d "$C/u3" ] || python3 "$ROOT/calibration/calib_bigspheres.py" "$C/u3" 200 128 196 1.5 30 23
 require_idle_machine
 echo "GPU: $GPU -> $MACHINE_CONSTANTS"
 for r in $(seq 1 $REPS); do

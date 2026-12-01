@@ -25,7 +25,7 @@ The code is in git, but several things the experiments need are untracked.
    ```
    Some inputs cannot be regenerated, so they must be copied: the 100-block sets `generated-tissue-block*`, and Pierce's MICrONS and sphere `.pre`/OBJ files from Pierce's benchmark harness (see `README.md`, *Inputs*).
 3. **Parsers.** These live in the untracked `paper_experiments/` (see `README.md`, *From logs to numbers*). Copy at least the folders listed there, or parse the logs on the 4090 machine instead.
-4. **Not needed:** `build/`, `experiment_data/` and `results/` (regenerated), and `heldout_data/calib_*` (`calibrate.sh` regenerates the identical scenes).
+4. **Not needed:** `build/`, `experiment_data/` and `results/` (regenerated), and `experiment_data/calib/` (`calibrate.sh` regenerates the identical scenes).
 
 ## 3. Build
 
