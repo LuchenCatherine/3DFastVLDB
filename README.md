@@ -6,7 +6,7 @@ GPU spatial join for 3D triangle meshes on NVIDIA RT cores (OptiX). Both inputs 
 
 | Path | Contents |
 |---|---|
-| `spatialJoinBatchGAS/` | The system (`mainPaperBatchGAS`): batched GAS grouping, large-object partitioning and culling, edge dedup, incremental insert/delete. `STRUCTURES.md` describes the main data structures. |
+| `spatialJoinBatchGAS/` | The system (`mainPaperBatchGAS`): batched GAS grouping, large-object partitioning and culling, edge dedup, incremental insert/delete. |
 | `spatialJoinBatchGAS/scripts/` | Experiment scripts, machine calibration, data preparation. See `scripts/README.md` and `scripts/NEW_MACHINE.md`. |
 | `baseline/` | CPU baseline (`cpu_join`, CGAL + OpenMP) and `partition_pieces`. |
 | `calibration/` | Generators for the synthetic calibration scenes (used by `scripts/calibrate.sh`). |
